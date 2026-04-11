@@ -1,7 +1,8 @@
 import { join, normalize } from "node:path";
+import { Colors, EmbedBuilder } from "discord.js";
 import { z } from "zod";
 import type { AgentRunContext } from "../agents/types.js";
-import { sendInTaskThread } from "../discord/taskThreadMessaging.js";
+import { manifestAuthorName, sendInTaskThread } from "../discord/taskThreadMessaging.js";
 import type { ChatMessage } from "../openrouter/client.js";
 
 const fileEntrySchema = z.object({
@@ -248,7 +249,13 @@ export async function runDevCodegen(
     const raw = await callDevModel(ctx, devModel, messages, maxTokens);
     if (!raw.trim()) {
       await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
-        content: clip(`[Dev codegen] Empty model response on pass ${p + 1}.`, 1900),
+        embeds: [
+          new EmbedBuilder()
+            .setColor(Colors.Red)
+            .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
+            .setTitle(`Codegen pass ${p + 1}`)
+            .setDescription(clip(`Empty model response.`, 1900)),
+        ],
       });
       break;
     }
@@ -275,10 +282,15 @@ export async function runDevCodegen(
         parsed = codegenPayloadSchema.parse(JSON.parse(json) as unknown);
       } catch {
         await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
-          content: clip(
-            `[Dev codegen] Could not parse model JSON on pass ${p + 1}. Raw (truncated):\n${clip(raw, 1200)}`,
-            1900,
-          ),
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Red)
+              .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
+              .setTitle(`Codegen pass ${p + 1} — parse error`)
+              .setDescription(
+                clip(`Could not parse model JSON. Raw (truncated):\n${clip(raw, 1200)}`, 3900),
+              ),
+          ],
         });
         break;
       }
@@ -297,7 +309,13 @@ export async function runDevCodegen(
 
     if (parsed.summary) {
       await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
-        content: clip(`[Dev — pass ${p + 1}/${passes}] ${parsed.summary}`, 1900),
+        embeds: [
+          new EmbedBuilder()
+            .setColor(Colors.Blurple)
+            .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
+            .setTitle(`Codegen pass ${p + 1}/${passes}`)
+            .setDescription(clip(parsed.summary, 3900)),
+        ],
       });
     }
   }

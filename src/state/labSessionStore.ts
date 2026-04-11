@@ -16,6 +16,8 @@ const labSessionSchema = z.object({
   lastKickoffAt: z.string().optional(),
   lastStatusAt: z.string().optional(),
   lastStatusDigest: z.string().optional(),
+  /** Lead-Bot asked a planning follow-up; next message in the lab channel from this user counts without "lead bot". */
+  awaitingPlanningReply: z.boolean().optional(),
 });
 
 const persistedSchema = z.object({

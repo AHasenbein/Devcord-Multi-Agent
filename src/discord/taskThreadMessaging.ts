@@ -1,8 +1,20 @@
 import type { MessageCreateOptions } from "discord.js";
 import type { BotRegistry } from "./botRegistry.js";
 
+const warnedMissingBotIds = new Set<string>();
+
 function posterFor(registry: BotRegistry, botId: string) {
-  return registry.getBot(botId) ?? registry.getCommandBot();
+  const bot = registry.getBot(botId);
+  if (!bot) {
+    if (!warnedMissingBotIds.has(botId)) {
+      warnedMissingBotIds.add(botId);
+      console.warn(
+        `[discord] No manifest bot "${botId}" — messages use the command bot instead. Add "${botId}" to your bots manifest.`,
+      );
+    }
+    return registry.getCommandBot();
+  }
+  return bot;
 }
 
 /**

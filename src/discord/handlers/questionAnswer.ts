@@ -5,6 +5,7 @@ import type { BotRegistry, RegisteredBot } from "../botRegistry.js";
 import type { ChatMessage, OpenRouterClient } from "../../openrouter/client.js";
 import type { TaskRunStore } from "../../state/taskRunStore.js";
 import type { ThreadStateStore } from "../../state/threadState.js";
+import type { ToolRunner } from "../../tools/toolRunner.js";
 
 const HISTORY_LIMIT = 10;
 const MAX_DISCORD_CHARS = 1900;
@@ -17,6 +18,7 @@ export type QuestionAnswerServices = {
   registry: BotRegistry;
   taskRuns: TaskRunStore;
   threadState: ThreadStateStore;
+  toolRunner: ToolRunner;
 };
 
 const SYSTEM_PROMPT_BASE = [
@@ -24,7 +26,8 @@ const SYSTEM_PROMPT_BASE = [
   "Answer clearly in 2–5 short sentences unless the user explicitly asks for more depth.",
   "A LIVE CONTEXT block is appended to your instructions on every message — it lists real bot identities and current task-run state from this host. Trust it for questions about which bot is which, whether SWE/Dev is busy, and what task text is associated with a run.",
   "SWE / Lead SWE / Dev-Bot refer to the same bot (manifest id usually `dev`). Lead-Bot / Manager is the manager bot. You are the QA bot.",
-  "If the user asks the Manager to confirm something, say they should ask **Lead-Bot** in the **lab channel** (see LIVE CONTEXT for the channel id): Manager reads that channel and task threads; this Q&A channel only receives snapshots below, not live Discord thread messages.",
+  "When THIS THREAD RUNTIME DETAIL is present, you are answering about that specific task thread — use it for frameworks (package.json), phase, workspace path, and TASK.md. If absent, you may still summarize from the global active-run list.",
+  "If the user asks the Manager to confirm something, say they should ask **Lead-Bot** in the **lab channel** (see LIVE CONTEXT for the channel id): Manager reads that channel and task threads.",
   "If LIVE CONTEXT shows no active runs, say no in-flight task appears in saved state (or the process just started).",
   "Do not claim you read files or repositories unless that context is provided in the conversation.",
   "Use normal English spacing: a single space between every word, and a space after punctuation before the next sentence (never output run-ons like Texasis).",
@@ -33,6 +36,8 @@ const SYSTEM_PROMPT_BASE = [
 function buildLiveContextBlock(
   config: AppConfig,
   services: QuestionAnswerServices,
+  threadRuntimeDetail?: string,
+  channelRunSnapshots?: string,
 ): string {
   const lines: string[] = [];
   lines.push(`Lab / task channel id: \`${config.env.TASK_CHANNEL_ID}\` (use !task and Manager planning here).`);
@@ -61,6 +66,107 @@ function buildLiveContextBlock(
       lines.push(`…and ${active.length - cap} more (truncated).`);
     }
   }
+  if (channelRunSnapshots?.trim()) {
+    lines.push("");
+    lines.push("---");
+    lines.push("ACTIVE RUN SNAPSHOTS (workspace hints for Q&A channel — up to a few in-flight runs):");
+    lines.push(channelRunSnapshots.trim());
+  }
+  if (threadRuntimeDetail?.trim()) {
+    lines.push("");
+    lines.push("---");
+    lines.push("THIS THREAD RUNTIME DETAIL (authoritative for the channel you are answering in):");
+    lines.push(threadRuntimeDetail.trim());
+  }
+  return lines.join("\n");
+}
+
+/** Short lines for the global Q&A channel (multiple runs) — frameworks from package.json when present. */
+async function buildActiveRunsChannelSnapshot(
+  services: QuestionAnswerServices,
+  maxRuns = 4,
+): Promise<string | undefined> {
+  const runs = services.taskRuns.listActiveRuns().slice(0, maxRuns);
+  if (runs.length === 0) {
+    return undefined;
+  }
+  const parts: string[] = [];
+  for (const run of runs) {
+    const tr = services.threadState.getThread(run.threadId);
+    const head = `• \`${run.threadId}\` — **${run.phase}**${run.paused ? " (paused)" : ""} — ${clip(tr?.taskPreview ?? run.taskDescription, 160)}`;
+    const lines: string[] = [head];
+    const ws = run.workspacePath?.trim();
+    if (ws) {
+      try {
+        const raw = await services.toolRunner.readText(`${ws}/package.json`);
+        const parsed = JSON.parse(raw) as {
+          dependencies?: Record<string, string>;
+          devDependencies?: Record<string, string>;
+        };
+        const names = Object.keys({ ...parsed.dependencies, ...parsed.devDependencies }).slice(0, 30);
+        if (names.length > 0) {
+          lines.push(`  package.json: ${names.join(", ")}`);
+        }
+      } catch {
+        lines.push("  (no package.json yet)");
+      }
+    }
+    parts.push(lines.join("\n"));
+  }
+  return parts.join("\n\n");
+}
+
+async function buildThreadRuntimeDetail(
+  threadId: string,
+  services: QuestionAnswerServices,
+): Promise<string> {
+  const lines: string[] = [];
+  lines.push(`Thread id: \`${threadId}\``);
+  const tr = services.threadState.getThread(threadId);
+  if (tr) {
+    lines.push(`Task preview: ${clip(tr.taskPreview, 900)}`);
+    lines.push(`Participating bot ids: ${tr.participatingBotIds.join(", ") || "—"}`);
+  } else {
+    lines.push("Thread not in local thread-state store (unknown task metadata).");
+  }
+
+  const run = services.taskRuns.get(threadId);
+  if (run) {
+    lines.push(`Run phase: **${run.phase}**`);
+    lines.push(`Paused: ${run.paused ? "yes" : "no"}`);
+    lines.push(`Cancelled: ${run.cancelled ? "yes" : "no"}`);
+    lines.push(`Workspace path on host: \`${run.workspacePath ?? "(not set yet)"}\``);
+    if (run.lastError) {
+      lines.push(`Last error: ${clip(run.lastError, 400)}`);
+    }
+  } else {
+    lines.push("No TaskRun row for this thread id yet.");
+  }
+
+  const ws = run?.workspacePath?.trim();
+  if (ws) {
+    try {
+      const raw = await services.toolRunner.readText(`${ws}/package.json`);
+      const parsed = JSON.parse(raw) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      const deps = { ...parsed.dependencies, ...parsed.devDependencies };
+      const names = Object.keys(deps);
+      lines.push(
+        `package.json — dependency names (${names.length}): ${names.slice(0, 50).join(", ") || "(none)"}`,
+      );
+    } catch {
+      lines.push("No readable package.json in workspace (static site or not generated yet).");
+    }
+    try {
+      const taskMd = await services.toolRunner.readText(`${ws}/TASK.md`);
+      lines.push(`TASK.md excerpt:\n${clip(taskMd, 2500)}`);
+    } catch {
+      lines.push("TASK.md missing or unreadable.");
+    }
+  }
+
   return lines.join("\n");
 }
 
@@ -100,8 +206,11 @@ export function createQuestionAnswerHandler(
   services: QuestionAnswerServices,
   qaBot: RegisteredBot,
 ): (message: Message) => Promise<void> {
-  const channelId = config.env.QUESTION_ANSWER_CHANNEL_ID;
-  if (!channelId) {
+  const qaChannelId = config.env.QUESTION_ANSWER_CHANNEL_ID;
+  const enableTaskThreads = process.env.QA_TASK_THREADS !== "0";
+  const threadPrefix = process.env.QA_THREAD_PREFIX ?? "?";
+
+  if (!qaChannelId && !enableTaskThreads) {
     return async () => {};
   }
 
@@ -116,8 +225,7 @@ export function createQuestionAnswerHandler(
         messageId: message.id,
         guildId: message.guildId,
         channelId: message.channelId,
-        expectedChannelId: channelId,
-        channelMatch: message.channelId === channelId,
+        qaChannelId: qaChannelId ?? "(none)",
         contentLength: message.content.length,
       });
     }
@@ -134,7 +242,28 @@ export function createQuestionAnswerHandler(
     if (!message.inGuild()) {
       return;
     }
-    if (message.channelId !== channelId) {
+
+    const inQaChannel = Boolean(qaChannelId && message.channelId === qaChannelId);
+    const inTrackedTaskThread =
+      enableTaskThreads &&
+      message.channel.isThread() &&
+      message.channel.parentId === config.env.TASK_CHANNEL_ID &&
+      Boolean(services.threadState.getThread(message.channel.id));
+
+    if (!inQaChannel && !inTrackedTaskThread) {
+      return;
+    }
+
+    if (inTrackedTaskThread) {
+      const mentioned = message.mentions.users.has(qaUserId);
+      const prefixed =
+        threadPrefix.length > 0 && message.content.trimStart().startsWith(threadPrefix);
+      if (!mentioned && !prefixed) {
+        return;
+      }
+    }
+
+    if (!message.channel.isTextBased()) {
       return;
     }
 
@@ -143,23 +272,40 @@ export function createQuestionAnswerHandler(
       messageId: message.id,
       channelId: message.channelId,
       channelType: message.channel.type,
+      inQaChannel,
+      inTrackedTaskThread,
       authorId: message.author.id,
       authorTag: message.author.tag,
       contentLength: message.content.length,
       preview: preview || "(empty)",
     });
 
-    if (message.channel.type !== ChannelType.GuildText) {
-      console.log("[qa] skip: channel is not GuildText", { channelType: message.channel.type });
+    if (inQaChannel && message.channel.type !== ChannelType.GuildText) {
+      console.log("[qa] skip: Q&A channel must be a text channel", { channelType: message.channel.type });
       return;
     }
 
-    const prompt = message.content.trim();
+    let prompt = message.content.trim();
+    const mentionRe = new RegExp(`<@!?${qaUserId}>`, "g");
+    prompt = prompt.replace(mentionRe, "").replace(/\s+/g, " ").trim();
+    if (inTrackedTaskThread && threadPrefix.length > 0 && prompt.startsWith(threadPrefix)) {
+      prompt = prompt.slice(threadPrefix.length).trim();
+    }
     if (!prompt) {
-      console.log(
-        "[qa] skip: empty text after trim (often Message Content Intent off for this bot app)",
-        { rawLength: message.content.length },
-      );
+      if (inTrackedTaskThread && message.mentions.users.has(qaUserId)) {
+        await message.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Blurple)
+              .setDescription("Ask something specific — e.g. **?**what stack is this using? or add text after **@me**."),
+          ],
+        });
+      } else {
+        console.log(
+          "[qa] skip: empty text after trim (often Message Content Intent off for this bot app)",
+          { rawLength: message.content.length },
+        );
+      }
       return;
     }
 
@@ -189,6 +335,16 @@ export function createQuestionAnswerHandler(
       console.log("[qa] calling OpenRouter", { model });
       await message.channel.sendTyping();
 
+      let threadRuntimeDetail: string | undefined;
+      if (inTrackedTaskThread && message.channel.isThread()) {
+        threadRuntimeDetail = await buildThreadRuntimeDetail(message.channel.id, services);
+      }
+
+      let channelRunSnapshots: string | undefined;
+      if (inQaChannel && !inTrackedTaskThread) {
+        channelRunSnapshots = await buildActiveRunsChannelSnapshot(services);
+      }
+
       const recent = await message.channel.messages.fetch({ limit: HISTORY_LIMIT });
       const ordered = [...recent.values()].sort(
         (a, b) => a.createdTimestamp - b.createdTimestamp,
@@ -214,7 +370,7 @@ export function createQuestionAnswerHandler(
         }
       }
 
-      const live = buildLiveContextBlock(config, services);
+      const live = buildLiveContextBlock(config, services, threadRuntimeDetail, channelRunSnapshots);
       const systemPrompt = clip(
         `${SYSTEM_PROMPT_BASE}\n\n---\nLIVE CONTEXT (authoritative for this host):\n${live}\n---`,
         12_000,

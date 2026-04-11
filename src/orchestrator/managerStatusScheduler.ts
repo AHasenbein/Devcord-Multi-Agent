@@ -2,6 +2,7 @@ import { Colors, EmbedBuilder, type Message } from "discord.js";
 import type { AppConfig } from "../config/appConfig.js";
 import { resolveModelForBot } from "../config/botsManifest.js";
 import type { BotRegistry } from "../discord/botRegistry.js";
+import { sendAsBot } from "../discord/taskThreadMessaging.js";
 import type { OpenRouterClient } from "../openrouter/client.js";
 import type { LabSessionStore, LabSession } from "../state/labSessionStore.js";
 import type { TaskRunStore } from "../state/taskRunStore.js";
@@ -125,7 +126,7 @@ export class ManagerStatusScheduler {
         }
 
         const recent = await thread.messages.fetch({ limit: 10 });
-        const list = [...recent.values()];
+        const list = [...recent.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
         const digest = buildDigest(list);
         if (session.lastStatusDigest === digest) {
           continue;
@@ -150,11 +151,10 @@ export class ManagerStatusScheduler {
           .setFooter({ text: `threadId=${thread.id}` })
           .setTimestamp(new Date());
 
-        // Always post status in the task thread so participants see progress locally.
-        await thread.send({ embeds: [embed] });
-        // Also mirror to the configured updates target when different from thread.
+        const payload = { embeds: [embed] };
+        await sendAsBot(this.registry, thread.id, managerBotId, payload);
         if (target.id !== thread.id) {
-          await target.send({ embeds: [embed] });
+          await sendAsBot(this.registry, target.id, managerBotId, payload);
         }
 
         this.sessions.upsert({

@@ -160,7 +160,7 @@ export class TaskPipeline {
         ctx,
         qaModel,
         "You are QA bot. Review the proposed implementation and return: risks, improvements, and one test strategy.",
-        260,
+        1200,
         4000,
       );
       await sendInTaskThread(ctx.registry, ctx.taskThread.id, "qa", {
@@ -230,6 +230,7 @@ export class TaskPipeline {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.DarkButNotBlack)
+              .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
               .setTitle("Local preview (skipped)")
               .setDescription(
                 "Shell is in **noop** mode — no `npm install`, no local URL. Set **`TOOLRUNNER_EXEC_MODE=allowlist`** and restart the bot to enable installs and `http://127.0.0.1/...` preview on this machine.",
@@ -241,44 +242,55 @@ export class TaskPipeline {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Blurple)
+              .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
               .setTitle("Local preview — npm install")
               .setDescription("Installing dependencies (can take a few minutes on first run)."),
           ],
         });
         const inst = await runNpmInstall(ctx.toolRunner, workspace, installTimeout);
         if (inst.exitCode !== 0 && !inst.skipped) {
-          await sendInTaskThread(
-            ctx.registry,
-            ctx.taskThread.id,
-            "dev",
-            { content: `npm install exited with code **${inst.exitCode}** — continuing if possible.` },
-          );
+          await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
+            embeds: [
+              new EmbedBuilder()
+                .setColor(Colors.Orange)
+                .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
+                .setTitle("npm install")
+                .setDescription(
+                  `Install exited with code **${inst.exitCode}** — continuing if possible.`,
+                ),
+            ],
+          });
         }
         if (await hasBuildScript(workspace)) {
           await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
             embeds: [
               new EmbedBuilder()
                 .setColor(Colors.Blurple)
+                .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
                 .setTitle("Local preview — build")
                 .setDescription("Running `npm run build` …"),
             ],
           });
           const build = await runNpmBuildIfPresent(ctx.toolRunner, workspace, buildTimeout);
           if (build.ran && build.exitCode !== 0 && !build.skipped) {
-            await sendInTaskThread(
-              ctx.registry,
-              ctx.taskThread.id,
-              "dev",
-              {
-                content: `Build exited with code **${build.exitCode}** — serving whatever exists (e.g. static files).`,
-              },
-            );
+            await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
+              embeds: [
+                new EmbedBuilder()
+                  .setColor(Colors.Orange)
+                  .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
+                  .setTitle("Build")
+                  .setDescription(
+                    `Build exited with code **${build.exitCode}** — serving whatever exists (e.g. static files).`,
+                  ),
+              ],
+            });
           }
         }
         await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Green)
+              .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
               .setTitle("Local preview — static server")
               .setDescription("Starting `npx serve` — next message will include the **127.0.0.1** URL."),
           ],
@@ -289,6 +301,7 @@ export class TaskPipeline {
             embeds: [
               new EmbedBuilder()
                 .setColor(Colors.Green)
+                .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
                 .setTitle("Open in your browser (this PC)")
                 .setDescription(
                   `**${preview.url}**\nServing \`${preview.serveDir}\` from the bot’s workspace.\nOnly works on the machine running the bot (not from your phone on cellular).`,
@@ -300,6 +313,7 @@ export class TaskPipeline {
             embeds: [
               new EmbedBuilder()
                 .setColor(Colors.Red)
+                .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
                 .setTitle("Local preview failed")
                 .setDescription(preview.reason),
             ],
@@ -310,6 +324,7 @@ export class TaskPipeline {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Green)
+              .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
               .setTitle("Local preview — static server")
               .setDescription(
                 "No `package.json` — serving the workspace as static files (e.g. `index.html`).",
@@ -322,6 +337,7 @@ export class TaskPipeline {
             embeds: [
               new EmbedBuilder()
                 .setColor(Colors.Green)
+                .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
                 .setTitle("Open in your browser (this PC)")
                 .setDescription(
                   `**${preview.url}**\nServing \`${preview.serveDir}\` from the bot’s workspace.`,
@@ -333,6 +349,7 @@ export class TaskPipeline {
             embeds: [
               new EmbedBuilder()
                 .setColor(Colors.Red)
+                .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
                 .setTitle("Local preview failed")
                 .setDescription(preview.reason),
             ],

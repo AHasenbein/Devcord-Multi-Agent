@@ -1,4 +1,4 @@
-import { ChannelType, type Message } from "discord.js";
+import { ChannelType, Colors, EmbedBuilder, type Message } from "discord.js";
 import type { AppConfig } from "../../config/appConfig.js";
 import type { BotRegistry } from "../botRegistry.js";
 import type { ThreadStateStore } from "../../state/threadState.js";
@@ -71,8 +71,12 @@ export function createManagerThreadAckHandler(
     const line = PHRASES[Math.floor(Math.random() * PHRASES.length)]!;
     try {
       await sendInTaskThread(registry, message.channel.id, managerBotId, {
-        content: line,
         reply: { messageReference: message },
+        embeds: [
+          new EmbedBuilder()
+            .setColor(Colors.Gold)
+            .setDescription(line),
+        ],
       });
     } catch {
       // ignore (missing permissions, thread gone, etc.)

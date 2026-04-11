@@ -16,6 +16,7 @@ import type { LabSessionStore } from "../../state/labSessionStore.js";
 import { buildLabSessionId } from "../../state/labSessionStore.js";
 import type { StartTaskServices } from "../../orchestrator/startTaskFromLab.js";
 import { startTaskFromLab } from "../../orchestrator/startTaskFromLab.js";
+import { manifestAuthorName, sendAsBot, sendInTaskThread } from "../taskThreadMessaging.js";
 
 const MANAGER_HISTORY_LIMIT = 10;
 const MAX_CLEAR_MESSAGES = 500;
@@ -44,11 +45,12 @@ function clip(text: string, max = 1800): string {
 
 async function safeReply(message: Message, content: string): Promise<void> {
   const body = clip(content, 1800) || "I hit an unexpected reply issue. Please try again.";
+  const embed = new EmbedBuilder().setColor(Colors.Gold).setDescription(body);
   try {
-    await message.reply(body);
+    await message.reply({ embeds: [embed] });
   } catch {
     if (message.channel.isTextBased() && message.channel.isSendable()) {
-      await message.channel.send(body);
+      await message.channel.send({ embeds: [embed] });
     }
   }
 }
@@ -58,35 +60,39 @@ async function sendDevKickoffAck(
   channelId: string,
   threadMention: string,
 ): Promise<void> {
-  const devBot = registry.getBot("dev");
-  if (!devBot?.client.user) {
-    return;
+  try {
+    await sendAsBot(registry, channelId, "dev", {
+      embeds: [
+        new EmbedBuilder()
+          .setColor(Colors.Blurple)
+          .setAuthor({ name: manifestAuthorName(registry, "dev") })
+          .setTitle("Build started")
+          .setDescription(
+            `Got it — working on it now. I'll post progress in ${threadMention} as I build.`,
+          ),
+      ],
+    });
+  } catch {
+    // ignore (channel gone / permissions)
   }
-
-  const channel = await devBot.client.channels.fetch(channelId);
-  if (!channel?.isTextBased() || !channel.isSendable()) {
-    return;
-  }
-
-  await channel.send(
-    `Got it — working on it now. I'll post progress in ${threadMention} as I build.`,
-  );
 }
 
 async function sendDevThreadStartUpdate(registry: BotRegistry, threadId: string): Promise<void> {
-  const devBot = registry.getBot("dev");
-  if (!devBot?.client.user) {
-    return;
+  try {
+    await sendInTaskThread(registry, threadId, "dev", {
+      embeds: [
+        new EmbedBuilder()
+          .setColor(Colors.Blurple)
+          .setAuthor({ name: manifestAuthorName(registry, "dev") })
+          .setTitle("Live updates")
+          .setDescription(
+            "Watch this thread for **Step 1/4–4/4** posts (Dev → QA → codegen → Manager) as the run progresses.",
+          ),
+      ],
+    });
+  } catch {
+    // ignore
   }
-
-  const thread = await devBot.client.channels.fetch(threadId);
-  if (!thread?.isThread()) {
-    return;
-  }
-
-  await thread.send(
-    "Starting now: I'll scaffold the project first, then post incremental updates as each milestone completes.",
-  );
 }
 
 function parseManagerDecision(raw: string): ManagerDecision | undefined {
@@ -180,6 +186,39 @@ function isAddressedToManagerAlias(text: string): boolean {
 
 function hasExplicitStartIntent(text: string): boolean {
   return /\b(start|go ahead|build now|begin now|ship it|execute)\b/i.test(text);
+}
+
+/**
+ * True when the user is only confirming kickoff (no new product spec in this message).
+ * In that case we must use the accumulated lab {@link LabSession.draftSpec}, not the LLM's
+ * `taskDescription` (which can hallucinate unrelated app names).
+ */
+function isKickoffConfirmationOnly(text: string): boolean {
+  const stripped = text
+    .replace(/<@!?\d+>/g, "")
+    .replace(/^(lead\s*bot|manager\s*bot|hey\s*manager)\s+/i, "")
+    .trim();
+  if (stripped.length > 160) {
+    return false;
+  }
+  return (
+    /^(start(\s+building)?|go\s+ahead|build\s+now|begin(\s+now)?|ship\s+it|execute|yes[.!,]?\s*(start|go)?)\b/i.test(
+      stripped,
+    ) ||
+    /^just\s+start(ing)?\b/i.test(stripped) ||
+    /^(start|build)\s+(it|now)\b/i.test(stripped) ||
+    /^let'?s\s+(go|build|start)\b/i.test(stripped)
+  );
+}
+
+/** Final task text for `start_task`: session draft + latest message, or draft-only on pure "go" messages. */
+function buildKickoffTaskDescription(draftSpec: string, userPrompt: string): string {
+  const draft = draftSpec.trim();
+  const latest = userPrompt.trim();
+  if (isKickoffConfirmationOnly(latest) && draft.length > 0) {
+    return draft;
+  }
+  return [draft, latest].filter(Boolean).join("\n\n");
 }
 
 function isGenericBuildIntent(text: string): boolean {
@@ -286,6 +325,7 @@ function getDecisionPrompt(
         'action must be "plan_reply" or "start_task".',
         "If the user clearly asks to begin coding/building now, choose start_task.",
         "userFacingAck should be short and friendly.",
+        "For start_task, taskDescription is optional metadata only — the host will build the real task string from the saved draft spec + the user's messages (do not invent a different product or reuse unrelated examples).",
       ].join(" "),
     },
     {
@@ -345,10 +385,45 @@ export function createLabManagerHandler(
     const threadPriorityIntent =
       inLabTaskThread &&
       (isCancelTaskIntent(userPrompt) || getThreadDeleteScope(userPrompt) === "current");
+
+    const sessionForFollowUp = services.sessions.getByOwner(
+      message.guildId,
+      message.channelId,
+      message.author.id,
+    );
+    const labPlanningFollowUp =
+      inLabChannel &&
+      !inLabTaskThread &&
+      sessionForFollowUp?.phase === "planning" &&
+      sessionForFollowUp.awaitingPlanningReply === true;
+
+    // #region agent log
+    fetch("http://127.0.0.1:7462/ingest/33e61020-da19-4d46-87cb-22153dc65e67", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "aa1cf6" },
+      body: JSON.stringify({
+        sessionId: "aa1cf6",
+        hypothesisId: "E",
+        location: "labManager.ts:followUpGate",
+        message: "manager routing",
+        data: {
+          labPlanningFollowUp,
+          phase: sessionForFollowUp?.phase,
+          awaitingPlanningReply: sessionForFollowUp?.awaitingPlanningReply,
+          draftSpecLen: sessionForFollowUp?.draftSpec?.length ?? 0,
+          draftSpecHead: sessionForFollowUp?.draftSpec?.slice(0, 120) ?? "",
+          userPromptHead: userPrompt.slice(0, 120),
+        },
+        timestamp: Date.now(),
+      }),
+    }).catch(() => {});
+    // #endregion
+
     if (
       !shouldTrigger(message, managerUserId, triggerMode, phrasePrefix) &&
       !addressedAlias &&
-      !threadPriorityIntent
+      !threadPriorityIntent &&
+      !labPlanningFollowUp
     ) {
       return;
     }
@@ -594,6 +669,7 @@ export function createLabManagerHandler(
               phase: "planning",
               activeThreadId: undefined,
               updatedAt: new Date().toISOString(),
+              awaitingPlanningReply: false,
             };
           });
           await services.sessions.persist();
@@ -668,6 +744,7 @@ export function createLabManagerHandler(
             phase: "planning",
             activeThreadId: undefined,
             updatedAt: new Date().toISOString(),
+            awaitingPlanningReply: false,
           };
         });
         await services.sessions.persist();
@@ -704,15 +781,37 @@ export function createLabManagerHandler(
           labChannelId: message.channelId,
           ownerUserId: message.author.id,
           phase: current?.phase ?? "planning",
-          draftSpec: [current?.draftSpec ?? "", userPrompt].filter(Boolean).join("\n"),
+          // Replace, do not append — old draftSpec would stay first in TASK/thread title (see debug aa1cf6).
+          draftSpec: userPrompt,
           activeThreadId: current?.activeThreadId,
           updatedAt: new Date().toISOString(),
           lastKickoffAt: current?.lastKickoffAt,
           lastStatusAt: current?.lastStatusAt,
           lastStatusDigest: current?.lastStatusDigest,
+          awaitingPlanningReply: true,
         }),
       );
       await services.sessions.persist();
+      // #region agent log
+      fetch("http://127.0.0.1:7462/ingest/33e61020-da19-4d46-87cb-22153dc65e67", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "aa1cf6" },
+        body: JSON.stringify({
+          sessionId: "aa1cf6",
+          hypothesisId: "A",
+          location: "labManager.ts:genericBuildIntent",
+          message: "saved draft after generic website/app ask",
+          data: {
+            mergedDraftLen: services.sessions.getByOwner(message.guildId, message.channelId, message.author.id)
+              ?.draftSpec?.length,
+            mergedDraftHead: services.sessions
+              .getByOwner(message.guildId, message.channelId, message.author.id)
+              ?.draftSpec?.slice(0, 200),
+          },
+          timestamp: Date.now(),
+        }),
+      }).catch(() => {});
+      // #endregion
       return;
     }
 
@@ -772,6 +871,7 @@ export function createLabManagerHandler(
             lastKickoffAt: current?.lastKickoffAt,
             lastStatusAt: current?.lastStatusAt,
             lastStatusDigest: current?.lastStatusDigest,
+            awaitingPlanningReply: true,
           }),
         );
         await services.sessions.persist();
@@ -783,7 +883,30 @@ export function createLabManagerHandler(
       const nextDraft = parsed.updatedSpec || [existing?.draftSpec ?? "", userPrompt].filter(Boolean).join("\n");
 
       if (parsed.action === "start_task") {
-        const taskDescription = clip(parsed.taskDescription || nextDraft || userPrompt, 1500);
+        const taskDescription = clip(
+          buildKickoffTaskDescription(existing?.draftSpec ?? "", userPrompt),
+          1500,
+        );
+        // #region agent log
+        fetch("http://127.0.0.1:7462/ingest/33e61020-da19-4d46-87cb-22153dc65e67", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "aa1cf6" },
+          body: JSON.stringify({
+            sessionId: "aa1cf6",
+            hypothesisId: "B-D",
+            location: "labManager.ts:start_task",
+            message: "kickoff task text",
+            data: {
+              confirmOnly: isKickoffConfirmationOnly(userPrompt),
+              existingDraftLen: (existing?.draftSpec ?? "").length,
+              existingDraftHead: (existing?.draftSpec ?? "").slice(0, 220),
+              userPrompt,
+              taskDescriptionHead: taskDescription.slice(0, 280),
+            },
+            timestamp: Date.now(),
+          }),
+        }).catch(() => {});
+        // #endregion
         const parentChannel =
           message.channel.type === ChannelType.GuildText
             ? message.channel
@@ -823,23 +946,37 @@ export function createLabManagerHandler(
             labChannelId: message.channelId,
             ownerUserId: message.author.id,
             phase: "active",
-            draftSpec: nextDraft,
+            draftSpec: buildKickoffTaskDescription(existing?.draftSpec ?? "", userPrompt),
             activeThreadId: result.threadId,
             updatedAt: new Date().toISOString(),
             lastKickoffAt: new Date().toISOString(),
+            awaitingPlanningReply: false,
           }),
         );
         await services.sessions.persist();
 
         if (parsed.userFacingAck) {
-          await message.channel.send(parsed.userFacingAck);
+          await message.channel.send({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(Colors.Gold)
+                .setDescription(clip(parsed.userFacingAck, 4000)),
+            ],
+          });
         }
 
         const devBot = registry.getBot("dev");
         const devMention = devBot?.client.user ? `<@${devBot.client.user.id}>` : "Dev-Bot";
-        await message.channel.send(
-          `${devMention} start building this now: ${clip(taskDescription, 700)}\nThread: ${result.taskThreadMention}`,
-        );
+        await message.channel.send({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Blurple)
+              .setTitle("Handoff to Dev")
+              .setDescription(
+                `${devMention} start building this now:\n${clip(taskDescription, 700)}\n\n**Thread:** ${result.taskThreadMention}`,
+              ),
+          ],
+        });
         await sleep(DEV_HANDOFF_ACK_DELAY_MS);
         await sendDevKickoffAck(registry, message.channelId, result.taskThreadMention);
         await sleep(DEV_THREAD_UPDATE_DELAY_MS);
@@ -863,6 +1000,7 @@ export function createLabManagerHandler(
           lastKickoffAt: current?.lastKickoffAt,
           lastStatusAt: current?.lastStatusAt,
           lastStatusDigest: current?.lastStatusDigest,
+          awaitingPlanningReply: true,
         }),
       );
       await services.sessions.persist();

@@ -26,9 +26,10 @@ export function registerDiscordHandlers(
   });
 
   const qaChannelId = config.env.QUESTION_ANSWER_CHANNEL_ID;
-  if (qaChannelId) {
-    const qaBotId = config.env.QUESTION_ANSWER_BOT_ID ?? "qa";
-    const qaBot = registry.getBotOrThrow(qaBotId);
+  const qaTaskThreadsOn = process.env.QA_TASK_THREADS !== "0";
+  const qaBotId = config.env.QUESTION_ANSWER_BOT_ID ?? "qa";
+  const qaBot = registry.getBot(qaBotId);
+  if (qaBot && (qaChannelId || qaTaskThreadsOn)) {
     qaBot.client.once(Events.ClientReady, (ready) => {
       console.log(`[discord] Q&A bot ready: id=${qaBotId} userId=${ready.user.id} tag=${ready.user.tag}`);
     });
@@ -40,11 +41,18 @@ export function registerDiscordHandlers(
         registry,
         taskRuns: services.taskRuns,
         threadState: services.threadState,
+        toolRunner: services.toolRunner,
       }, qaBot),
     );
-    console.log(`[discord] Q&A enabled: bot="${qaBotId}" channel=${qaChannelId}`);
+    console.log(
+      `[discord] Q&A enabled: bot="${qaBotId}" dedicatedChannel=${qaChannelId ?? "(none)"} taskThreads=${qaTaskThreadsOn ? "on" : "off"}`,
+    );
+  } else if (!qaBot) {
+    console.warn(`[discord] Q&A skipped: manifest has no bot "${qaBotId}"`);
   } else {
-    console.log("[discord] Q&A disabled: QUESTION_ANSWER_CHANNEL_ID is unset");
+    console.log(
+      "[discord] Q&A disabled: set QUESTION_ANSWER_CHANNEL_ID and/or leave QA_TASK_THREADS unset (task-thread Q&A on by default)",
+    );
   }
 
   const managerBotId = config.env.LAB_MANAGER_BOT_ID ?? "manager";

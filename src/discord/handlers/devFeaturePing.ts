@@ -100,7 +100,8 @@ export function createDevMentionFeatureHandler(
         embeds: [
           new EmbedBuilder()
             .setColor(Colors.Orange)
-            .setTitle(manifestAuthorName(registry, "dev"))
+            .setAuthor({ name: manifestAuthorName(registry, "dev") })
+            .setTitle("Need details")
             .setDescription("What should I add or change? Put it in the **same message** as your @ mention."),
         ],
       });
@@ -157,6 +158,7 @@ export function createDevMentionFeatureHandler(
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       await sendAsBot(registry, message.channel.id, "dev", {
+        reply: { messageReference: message },
         embeds: [
           new EmbedBuilder()
             .setColor(Colors.Red)

@@ -14,6 +14,7 @@ import { TaskPipeline } from "./taskPipeline.js";
 import type { TaskRunStore } from "../state/taskRunStore.js";
 import type { ThreadStateStore } from "../state/threadState.js";
 import type { ToolRunner } from "../tools/toolRunner.js";
+import { manifestAuthorName, sendInTaskThread } from "../discord/taskThreadMessaging.js";
 
 export type StartTaskServices = {
   threadState: ThreadStateStore;
@@ -50,18 +51,41 @@ function truncateTitle(text: string, max = 90): string {
 
 async function postFirstThreadMessage(registry: BotRegistry, thread: ThreadChannel): Promise<void> {
   const managerId = process.env.LAB_MANAGER_BOT_ID ?? "manager";
-  const poster = registry.getBot(managerId) ?? registry.getCommandBot();
-  const ch = await poster.client.channels.fetch(thread.id);
-  if (!ch?.isTextBased() || !ch.isSendable()) {
-    return;
+  try {
+    await sendInTaskThread(registry, thread.id, managerId, {
+      embeds: [
+        new EmbedBuilder()
+          .setColor(Colors.Green)
+          .setAuthor({ name: manifestAuthorName(registry, managerId) })
+          .setTitle("Kickoff")
+          .setDescription("Let's get started on building the app!"),
+      ],
+    });
+  } catch (err) {
+    console.error("[startTaskFromLab] first thread message failed", err);
   }
-  await ch.send({
-    content: "Let's get started on building the app!",
-  });
 }
 
 export async function startTaskFromLab(input: StartTaskInput): Promise<StartTaskResult> {
   const { registry, services, parentChannel, guildId, ownerUserId, taskDescription } = input;
+  // #region agent log
+  fetch("http://127.0.0.1:7462/ingest/33e61020-da19-4d46-87cb-22153dc65e67", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "aa1cf6" },
+    body: JSON.stringify({
+      sessionId: "aa1cf6",
+      hypothesisId: "D",
+      location: "startTaskFromLab.ts:entry",
+      message: "thread name source",
+      data: {
+        reason: input.reason ?? "",
+        titleForThread: truncateTitle(taskDescription),
+        taskDescriptionHead: taskDescription.slice(0, 280),
+      },
+      timestamp: Date.now(),
+    }),
+  }).catch(() => {});
+  // #endregion
   const thread = await parentChannel.threads.create({
     name: truncateTitle(taskDescription),
     autoArchiveDuration: ThreadAutoArchiveDuration.OneDay,
@@ -107,7 +131,10 @@ export async function startTaskFromLab(input: StartTaskInput): Promise<StartTask
     taskDescription,
   };
 
-  await services.pipeline.onTaskCreated(ctx);
+  // Run pipeline in the background so lab-channel kickoff messages (manager handler) stay before / parallel to thread work.
+  void services.pipeline.onTaskCreated(ctx).catch((err: unknown) => {
+    console.error("[task-pipeline] onTaskCreated failed", err);
+  });
 
   return {
     threadId: thread.id,
