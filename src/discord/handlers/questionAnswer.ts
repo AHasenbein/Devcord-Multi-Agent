@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { ChannelType, type Message } from "discord.js";
+import { ChannelType, type GuildTextBasedChannel, type Message } from "discord.js";
 import type { AppConfig } from "../../config/appConfig.js";
 import { resolveModelForBot } from "../../config/botsManifest.js";
 import { detectHighComputeIntent } from "../../config/highCompute.js";
@@ -11,6 +11,7 @@ import type { TaskRunStore } from "../../state/taskRunStore.js";
 import type { ThreadStateStore } from "../../state/threadState.js";
 import type { ToolRunner } from "../../tools/toolRunner.js";
 import { sendAsBot } from "../taskThreadMessaging.js";
+import type { MessageCreateOptions } from "discord.js";
 import { clipText as clip } from "../../util/clipText.js";
 
 const HISTORY_LIMIT = 10;
@@ -652,6 +653,273 @@ function normalizeAssistantSpacing(raw: string): string {
   return s.replace(/\s+/g, " ").trim();
 }
 
+export type RunQuestionAnswerPipelineParams = {
+  config: AppConfig;
+  services: QuestionAnswerServices;
+  qaBot: RegisteredBot;
+  qaUserId: string;
+  prompt: string;
+  transcriptChannel: GuildTextBasedChannel;
+  guildId: string;
+  inQaChannel: boolean;
+  inTrackedTaskThread: boolean;
+  threadIdForDetail?: string;
+  /** When set, user-facing replies use `message.reply` and delegated dev posts may thread. */
+  sourceMessage?: Message;
+  dedupeKey: string;
+  /** Optional hook for voice TTS: receives the same user-visible answer text (delegation: dev answer). */
+  onAnswerText?: (text: string) => Promise<void>;
+  /**
+   * Voice / STT path: do not post anything to the text channel — only the spoken question + LIVE CONTEXT
+   * are sent to the model; user-visible output is via `onAnswerText` (e.g. TTS) only.
+   */
+  suppressQaTextOutput?: boolean;
+};
+
+/**
+ * Shared Q&A OpenRouter path for text messages and voice transcripts.
+ */
+export async function runQuestionAnswerPipeline(params: RunQuestionAnswerPipelineParams): Promise<void> {
+  const {
+    config,
+    services,
+    qaBot,
+    qaUserId,
+    prompt,
+    transcriptChannel,
+    guildId,
+    inQaChannel,
+    inTrackedTaskThread,
+    threadIdForDetail,
+    sourceMessage,
+    dedupeKey,
+    onAnswerText,
+    suppressQaTextOutput,
+  } = params;
+
+  const replyUser = async (text: string): Promise<void> => {
+    if (suppressQaTextOutput) {
+      return;
+    }
+    const clipped = clip(text, MAX_DISCORD_CHARS);
+    if (sourceMessage) {
+      await sourceMessage.reply(clipped);
+    } else {
+      await transcriptChannel.send(clipped);
+    }
+  };
+
+  if (qaMessageDedupe.has(dedupeKey)) {
+    console.warn("[qa] dedupe: skipping duplicate pipeline dispatch", { dedupeKey });
+    return;
+  }
+  qaMessageDedupe.add(dedupeKey);
+  if (qaMessageDedupe.size > 500) {
+    qaMessageDedupe.clear();
+  }
+
+  try {
+    if (!services.openRouter.isConfigured()) {
+      if (suppressQaTextOutput) {
+        console.warn("[qa] OpenRouter not configured (voice-only; not posting to channel)");
+      } else {
+        await replyUser(
+          "**OpenRouter not configured** — set `OPENROUTER_API_KEY` in `.env` and restart the bot.",
+        );
+      }
+      return;
+    }
+
+    const model = resolveModelForBot(qaBot.definition, process.env);
+    console.log("[qa] calling OpenRouter", { model, dedupeKey, suppressQaTextOutput: Boolean(suppressQaTextOutput) });
+    if (!suppressQaTextOutput) {
+      await transcriptChannel.sendTyping();
+    }
+
+    let threadRuntimeDetail: string | undefined;
+    if (inTrackedTaskThread && threadIdForDetail) {
+      threadRuntimeDetail = await buildThreadRuntimeDetail(threadIdForDetail, services);
+    }
+
+    let channelRunSnapshots: string | undefined;
+    if (inQaChannel && !inTrackedTaskThread) {
+      channelRunSnapshots = await buildActiveRunsChannelSnapshot(services);
+    }
+
+    const recentCompletedDigest = await buildRecentCompletedProjectsDigest(services);
+
+    const transcript: ChatMessage[] = [];
+    if (!suppressQaTextOutput) {
+      const recent = await transcriptChannel.messages.fetch({ limit: HISTORY_LIMIT });
+      const ordered = [...recent.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+
+      for (const m of ordered) {
+        const text = m.content.trim();
+        if (!text) {
+          continue;
+        }
+        if (m.author.bot && m.author.id !== qaUserId) {
+          continue;
+        }
+        const clippedMsg = clip(text, 2000);
+        if (m.author.id === qaUserId) {
+          transcript.push({ role: "assistant", content: clippedMsg });
+        } else {
+          transcript.push({
+            role: "user",
+            content: `${m.author.username}: ${clippedMsg}`,
+          });
+        }
+      }
+    }
+
+    const live = buildLiveContextBlock(config, services, {
+      threadRuntimeDetail,
+      channelRunSnapshots,
+      recentCompletedDigest,
+      guildId,
+    });
+    const systemPrompt = clip(
+      `${SYSTEM_PROMPT_BASE}\n\n---\nLIVE CONTEXT (authoritative for this host):\n${live}\n---`,
+      14_000,
+    );
+    const messages: ChatMessage[] = suppressQaTextOutput
+      ? [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: clip(prompt, 8000) },
+        ]
+      : [{ role: "system", content: systemPrompt }, ...transcript];
+
+    const delegateCodeEnabled =
+      inQaChannel && !inTrackedTaskThread && process.env.QA_DELEGATE_CODE_QUESTIONS !== "0";
+    const devBot = services.registry.getBot("dev");
+    let delegateToDev = false;
+    if (delegateCodeEnabled && devBot) {
+      delegateToDev = await classifyProgrammingQuestionForDelegation(services.openRouter, model, prompt);
+    }
+
+    if (delegateToDev && devBot) {
+      const devUserId = devBot.client.user?.id;
+      if (!suppressQaTextOutput) {
+        const handoff = buildDelegateHandoffContent(devUserId);
+        if (sourceMessage) {
+          await sourceMessage.reply({
+            content: handoff,
+            ...(devUserId ? { allowedMentions: { users: [devUserId] } } : {}),
+          });
+        } else {
+          await transcriptChannel.send({
+            content: handoff,
+            ...(devUserId ? { allowedMentions: { users: [devUserId] } } : {}),
+          });
+        }
+      }
+
+      const devModel = resolveModelForBot(devBot.definition, process.env);
+      const delegateMax = Math.min(
+        4096,
+        Math.max(256, Number.parseInt(process.env.QA_DELEGATE_MAX_TOKENS ?? "900", 10) || 900),
+      );
+      const devSystem = clip(
+        `${DELEGATED_DEV_QA_SYSTEM}\n\n---\nLIVE CONTEXT (authoritative for this host):\n${live}\n---`,
+        14_000,
+      );
+      const devMessages: ChatMessage[] = [
+        { role: "system", content: devSystem },
+        {
+          role: "user",
+          content: clip(`Answer this question only:\n\n${prompt}`, 6000),
+        },
+      ];
+      const devRes = await services.openRouter.chatCompletion({
+        model: devModel,
+        messages: devMessages,
+        temperature: 0.2,
+        maxTokens: delegateMax,
+        timeoutMs: qaOpenRouterTimeoutMs(),
+      });
+      const devText = devRes.content?.trim() ?? "";
+      if (!devText) {
+        console.warn("[qa] delegated dev model returned empty; falling back to QA", { dedupeKey });
+      } else {
+        const staggerMs = suppressQaTextOutput
+          ? 0
+          : Math.min(
+              5000,
+              Math.max(0, Number.parseInt(process.env.QA_DELEGATE_STAGGER_MS ?? "400", 10) || 400),
+            );
+        if (staggerMs > 0) {
+          await delay(staggerMs);
+        }
+        const answer = normalizeAssistantSpacing(devText);
+        if (!suppressQaTextOutput) {
+          const chunks = chunkDiscordContent(clip(answer, 20_000));
+          for (let i = 0; i < chunks.length; i++) {
+            const opts: MessageCreateOptions = { content: chunks[i] };
+            if (sourceMessage && i === 0) {
+              opts.reply = { messageReference: sourceMessage };
+            }
+            await sendAsBot(services.registry, transcriptChannel.id, "dev", opts);
+          }
+        }
+        console.log("[qa] handoff + dev reply (delegated)", {
+          dedupeKey,
+          devModel,
+          answerLength: answer.length,
+          staggerMs,
+          voiceOnly: Boolean(suppressQaTextOutput),
+        });
+        if (onAnswerText) {
+          await onAnswerText(answer);
+        }
+        return;
+      }
+    }
+
+    const { content, raw } = await services.openRouter.chatCompletion({
+      model,
+      messages,
+      temperature: 0.2,
+      maxTokens: qaMaxOutputTokens(),
+      timeoutMs: qaOpenRouterTimeoutMs(),
+    });
+
+    const stripped = content.trim();
+    if (!stripped) {
+      const firstChoice =
+        raw &&
+        typeof raw === "object" &&
+        "choices" in raw &&
+        Array.isArray((raw as { choices: unknown }).choices)
+          ? (raw as { choices: Array<{ finish_reason?: string }> }).choices[0]
+          : undefined;
+      const finishReason = firstChoice?.finish_reason;
+      console.warn("[qa] empty assistant content", { model, finishReason });
+      if (!suppressQaTextOutput) {
+        await replyUser(
+          "No answer text returned — the model responded empty (often when overloaded or filtered). Try again in a few seconds, or ask a shorter question.",
+        );
+      }
+      return;
+    }
+
+    const answer = clip(normalizeAssistantSpacing(stripped), MAX_DISCORD_CHARS);
+    await replyUser(answer);
+    if (onAnswerText) {
+      await onAnswerText(answer);
+    }
+    console.log("[qa] replied", { dedupeKey, answerLength: answer.length, voiceOnly: Boolean(suppressQaTextOutput) });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.error("[qa] OpenRouter or Discord reply failed", { dedupeKey, detail });
+    if (!suppressQaTextOutput) {
+      await replyUser(clip(`Q&A failed: ${detail}`, 2000));
+    }
+  } finally {
+    qaMessageDedupe.delete(dedupeKey);
+  }
+}
+
 export function createQuestionAnswerHandler(
   config: AppConfig,
   services: QuestionAnswerServices,
@@ -757,186 +1025,19 @@ export function createQuestionAnswerHandler(
       return;
     }
 
-    if (qaMessageDedupe.has(message.id)) {
-      console.warn("[qa] dedupe: skipping duplicate MessageCreate dispatch", { messageId: message.id });
-      return;
-    }
-    qaMessageDedupe.add(message.id);
-    if (qaMessageDedupe.size > 500) {
-      qaMessageDedupe.clear();
-    }
-
-    try {
-      if (!services.openRouter.isConfigured()) {
-        await message.reply({
-          content: "**OpenRouter not configured** — set `OPENROUTER_API_KEY` in `.env` and restart the bot.",
-        });
-        return;
-      }
-
-      const model = resolveModelForBot(qaBot.definition, process.env);
-      console.log("[qa] calling OpenRouter", { model });
-      await message.channel.sendTyping();
-
-      let threadRuntimeDetail: string | undefined;
-      if (inTrackedTaskThread && message.channel.isThread()) {
-        threadRuntimeDetail = await buildThreadRuntimeDetail(message.channel.id, services);
-      }
-
-      let channelRunSnapshots: string | undefined;
-      if (inQaChannel && !inTrackedTaskThread) {
-        channelRunSnapshots = await buildActiveRunsChannelSnapshot(services);
-      }
-
-      const recentCompletedDigest = await buildRecentCompletedProjectsDigest(services);
-
-      const recent = await message.channel.messages.fetch({ limit: HISTORY_LIMIT });
-      const ordered = [...recent.values()].sort(
-        (a, b) => a.createdTimestamp - b.createdTimestamp,
-      );
-
-      const transcript: ChatMessage[] = [];
-      for (const m of ordered) {
-        const text = m.content.trim();
-        if (!text) {
-          continue;
-        }
-        if (m.author.bot && m.author.id !== qaUserId) {
-          continue;
-        }
-        const clipped = clip(text, 2000);
-        if (m.author.id === qaUserId) {
-          transcript.push({ role: "assistant", content: clipped });
-        } else {
-          transcript.push({
-            role: "user",
-            content: `${m.author.username}: ${clipped}`,
-          });
-        }
-      }
-
-      const live = buildLiveContextBlock(config, services, {
-        threadRuntimeDetail,
-        channelRunSnapshots,
-        recentCompletedDigest,
-        guildId: message.guildId ?? undefined,
-      });
-      const systemPrompt = clip(
-        `${SYSTEM_PROMPT_BASE}\n\n---\nLIVE CONTEXT (authoritative for this host):\n${live}\n---`,
-        14_000,
-      );
-      const messages: ChatMessage[] = [{ role: "system", content: systemPrompt }, ...transcript];
-
-      const delegateCodeEnabled =
-        inQaChannel && !inTrackedTaskThread && process.env.QA_DELEGATE_CODE_QUESTIONS !== "0";
-      const devBot = services.registry.getBot("dev");
-      let delegateToDev = false;
-      if (delegateCodeEnabled && devBot) {
-        delegateToDev = await classifyProgrammingQuestionForDelegation(
-          services.openRouter,
-          model,
-          prompt,
-        );
-      }
-
-      if (delegateToDev && devBot) {
-        const devUserId = devBot.client.user?.id;
-        const handoff = buildDelegateHandoffContent(devUserId);
-        await message.reply({
-          content: handoff,
-          ...(devUserId ? { allowedMentions: { users: [devUserId] } } : {}),
-        });
-
-        const devModel = resolveModelForBot(devBot.definition, process.env);
-        const delegateMax = Math.min(
-          4096,
-          Math.max(256, Number.parseInt(process.env.QA_DELEGATE_MAX_TOKENS ?? "900", 10) || 900),
-        );
-        const devSystem = clip(
-          `${DELEGATED_DEV_QA_SYSTEM}\n\n---\nLIVE CONTEXT (authoritative for this host):\n${live}\n---`,
-          14_000,
-        );
-        // Do not pass full channel transcript — old topics (e.g. BST) pollute the answer for a new question (e.g. merge sort).
-        const devMessages: ChatMessage[] = [
-          { role: "system", content: devSystem },
-          {
-            role: "user",
-            content: clip(`Answer this question only:\n\n${prompt}`, 6000),
-          },
-        ];
-        const devRes = await services.openRouter.chatCompletion({
-          model: devModel,
-          messages: devMessages,
-          temperature: 0.2,
-          maxTokens: delegateMax,
-          timeoutMs: qaOpenRouterTimeoutMs(),
-        });
-        const devText = devRes.content?.trim() ?? "";
-        if (!devText) {
-          console.warn("[qa] delegated dev model returned empty; falling back to QA", { messageId: message.id });
-        } else {
-          const staggerMs = Math.min(
-            5000,
-            Math.max(0, Number.parseInt(process.env.QA_DELEGATE_STAGGER_MS ?? "400", 10) || 400),
-          );
-          if (staggerMs > 0) {
-            await delay(staggerMs);
-          }
-          const answer = normalizeAssistantSpacing(devText);
-          const chunks = chunkDiscordContent(clip(answer, 20_000));
-          for (let i = 0; i < chunks.length; i++) {
-            await sendAsBot(services.registry, message.channel.id, "dev", {
-              ...(i === 0 ? { reply: { messageReference: message } } : {}),
-              content: chunks[i],
-            });
-          }
-          console.log("[qa] handoff + dev reply (delegated)", {
-            messageId: message.id,
-            devModel,
-            answerLength: answer.length,
-            staggerMs,
-          });
-          return;
-        }
-      }
-
-      const { content, raw } = await services.openRouter.chatCompletion({
-        model,
-        messages,
-        temperature: 0.2,
-        maxTokens: qaMaxOutputTokens(),
-        timeoutMs: qaOpenRouterTimeoutMs(),
-      });
-
-      const stripped = content.trim();
-      if (!stripped) {
-        const firstChoice =
-          raw &&
-          typeof raw === "object" &&
-          "choices" in raw &&
-          Array.isArray((raw as { choices: unknown }).choices)
-            ? (raw as { choices: Array<{ finish_reason?: string }> }).choices[0]
-            : undefined;
-        const finishReason = firstChoice?.finish_reason;
-        console.warn("[qa] empty assistant content", { model, finishReason });
-        await message.reply({
-          content:
-            "No answer text returned — the model responded empty (often when overloaded or filtered). Try again in a few seconds, or ask a shorter question.",
-        });
-        return;
-      }
-
-      const answer = clip(normalizeAssistantSpacing(stripped), MAX_DISCORD_CHARS);
-      await message.reply(answer);
-      console.log("[qa] replied", { messageId: message.id, answerLength: answer.length });
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      console.error("[qa] OpenRouter or Discord reply failed", { messageId: message.id, detail });
-      await message.reply({
-        content: clip(`Q&A failed: ${detail}`, 2000),
-      });
-    } finally {
-      qaMessageDedupe.delete(message.id);
-    }
+    await runQuestionAnswerPipeline({
+      config,
+      services,
+      qaBot,
+      qaUserId,
+      prompt,
+      transcriptChannel: message.channel as GuildTextBasedChannel,
+      guildId: message.guildId ?? "",
+      inQaChannel,
+      inTrackedTaskThread,
+      threadIdForDetail: message.channel.isThread() ? message.channel.id : undefined,
+      sourceMessage: message,
+      dedupeKey: message.id,
+    });
   };
 }

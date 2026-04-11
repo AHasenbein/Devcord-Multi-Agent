@@ -4,6 +4,7 @@ import type { BotRegistry } from "./botRegistry.js";
 import type { LabSessionStore } from "../state/labSessionStore.js";
 import { createLabManagerHandler } from "./handlers/labManager.js";
 import { createQuestionAnswerHandler } from "./handlers/questionAnswer.js";
+import { maybeAutoJoinQaVoiceFromMessage, tryHandleQaVoiceCommand } from "./voice/qaVoiceSession.js";
 import { createTaskControlHandler } from "./handlers/taskControl.js";
 import { createDevMentionFeatureHandler } from "./handlers/devFeaturePing.js";
 import { createManagerThreadAckHandler } from "./handlers/managerThreadAck.js";
@@ -34,17 +35,29 @@ export function registerDiscordHandlers(
       console.log(`[discord] Q&A bot ready: id=${qaBotId} userId=${ready.user.id} tag=${ready.user.tag}`);
     });
     qaBot.client.removeAllListeners(Events.MessageCreate);
-    qaBot.client.on(
-      Events.MessageCreate,
-      createQuestionAnswerHandler(config, {
+    const qaHandler = createQuestionAnswerHandler(config, {
+      openRouter: services.openRouter,
+      registry,
+      taskRuns: services.taskRuns,
+      threadState: services.threadState,
+      toolRunner: services.toolRunner,
+      labSessions: sessions,
+    }, qaBot);
+    qaBot.client.on(Events.MessageCreate, async (message) => {
+      const voiceServices = {
         openRouter: services.openRouter,
         registry,
         taskRuns: services.taskRuns,
         threadState: services.threadState,
         toolRunner: services.toolRunner,
         labSessions: sessions,
-      }, qaBot),
-    );
+      };
+      if (await tryHandleQaVoiceCommand(message, config, voiceServices, qaBot)) {
+        return;
+      }
+      await maybeAutoJoinQaVoiceFromMessage(message, config, voiceServices, qaBot);
+      await qaHandler(message);
+    });
     console.log(
       `[discord] Q&A enabled: bot="${qaBotId}" dedicatedChannel=${qaChannelId ?? "(none)"} taskThreads=${qaTaskThreadsOn ? "on" : "off"}`,
     );

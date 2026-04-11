@@ -1,4 +1,5 @@
 import "dotenv/config";
+import sodium from "libsodium-wrappers";
 import { ZodError } from "zod";
 import { loadAppConfig } from "./config/appConfig.js";
 import { BotRegistry } from "./discord/botRegistry.js";
@@ -10,9 +11,11 @@ import { LabSessionStore } from "./state/labSessionStore.js";
 import { TaskRunStore } from "./state/taskRunStore.js";
 import { ThreadStateStore } from "./state/threadState.js";
 import { ToolRunner } from "./tools/toolRunner.js";
+import { destroyAllQaVoiceConnections } from "./discord/voice/qaVoiceSession.js";
 
 async function main(): Promise<void> {
   try {
+    await sodium.ready;
     const config = loadAppConfig(process.env);
     const registry = BotRegistry.fromManifest(config.manifest, process.env);
     const threadState = await ThreadStateStore.open();
@@ -55,6 +58,7 @@ async function main(): Promise<void> {
     const shutdown = (signal: string): void => {
       console.log(`[devcord] shutdown signal received: ${signal}`);
       statusScheduler.stop();
+      destroyAllQaVoiceConnections();
       for (const { client } of registry.listBots()) {
         client.destroy();
       }
