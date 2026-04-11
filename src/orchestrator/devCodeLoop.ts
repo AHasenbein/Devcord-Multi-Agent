@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { AgentRunContext } from "../agents/types.js";
 import { manifestAuthorName, sendInTaskThread } from "../discord/taskThreadMessaging.js";
 import type { ChatMessage } from "../openrouter/client.js";
+import { clipText as clip } from "../util/clipText.js";
 
 const fileEntrySchema = z.object({
   path: z.string().min(1).max(2048),
@@ -37,24 +38,48 @@ export type DevCodegenOptions = {
   temperature?: number;
 };
 
-function clip(text: string, max: number): string {
-  const t = text.trim();
-  if (t.length <= max) {
-    return t;
-  }
-  return `${t.slice(0, max - 1)}…`;
-}
-
 function extractJsonObject(raw: string): string {
   let t = raw.trim();
   t = t.replace(/^```(?:json)?\s*/i, "");
   t = t.replace(/\s*```\s*$/i, "");
   const start = t.indexOf("{");
-  const end = t.lastIndexOf("}");
-  if (start >= 0 && end > start) {
-    return t.slice(start, end + 1);
+  if (start < 0) {
+    return t;
   }
-  return t;
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = start; i < t.length; i++) {
+    const c = t[i]!;
+    if (inString) {
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      if (c === "\\") {
+        escape = true;
+        continue;
+      }
+      if (c === '"') {
+        inString = false;
+        continue;
+      }
+      continue;
+    }
+    if (c === '"') {
+      inString = true;
+      continue;
+    }
+    if (c === "{") {
+      depth += 1;
+    } else if (c === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return t.slice(start, i + 1);
+      }
+    }
+  }
+  return t.slice(start);
 }
 
 function assertSafeRelativePath(rel: string): string {
@@ -76,7 +101,7 @@ function readCodegenEnv(highCompute?: boolean): {
   );
   let maxTokens = Math.min(
     16_000,
-    Math.max(1024, Number.parseInt(process.env.DEV_CODE_MAX_TOKENS ?? "4096", 10) || 4096),
+    Math.max(1024, Number.parseInt(process.env.DEV_CODE_MAX_TOKENS ?? "8192", 10) || 8192),
   );
   let passes = basePasses;
   if (highCompute) {
@@ -84,7 +109,7 @@ function readCodegenEnv(highCompute?: boolean): {
     if (Number.isFinite(hcTok) && hcTok >= 1024) {
       maxTokens = Math.min(16_000, hcTok);
     } else {
-      maxTokens = Math.min(16_000, Math.max(maxTokens, 8192));
+      maxTokens = Math.min(16_000, Math.max(maxTokens, 16_000));
     }
     const hcPass = Number.parseInt(process.env.DEV_CODE_PASSES_HIGH_COMPUTE ?? "", 10);
     if (Number.isFinite(hcPass) && hcPass >= 1) {
@@ -156,12 +181,17 @@ async function callDevModel(
   if (!ctx.openRouter.isConfigured()) {
     return "";
   }
+  const codegenTimeout = Number.parseInt(process.env.OPENROUTER_TIMEOUT_CODEGEN_MS ?? "120000", 10) || 120_000;
   const res = await ctx.openRouter.chatCompletion({
     model,
     temperature,
     maxTokens,
     messages,
+    timeoutMs: codegenTimeout,
   });
+  if (!res.content?.trim() && res.finishReason) {
+    console.warn("[devcode] empty model response", { finishReason: res.finishReason, model });
+  }
   return res.content ?? "";
 }
 

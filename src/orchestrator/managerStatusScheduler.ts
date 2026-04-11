@@ -6,14 +6,7 @@ import { sendAsBot } from "../discord/taskThreadMessaging.js";
 import type { OpenRouterClient } from "../openrouter/client.js";
 import type { LabSessionStore, LabSession } from "../state/labSessionStore.js";
 import type { TaskRunStore } from "../state/taskRunStore.js";
-
-function clip(text: string, max = 1500): string {
-  const t = text.trim();
-  if (t.length <= max) {
-    return t;
-  }
-  return `${t.slice(0, max - 1)}...`;
-}
+import { clipText as clip } from "../util/clipText.js";
 
 function buildDigest(messages: Message[]): string {
   return messages.map((m) => `${m.id}:${m.editedTimestamp ?? 0}`).join("|");

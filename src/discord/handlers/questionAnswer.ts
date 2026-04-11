@@ -8,6 +8,7 @@ import type { TaskRunStore } from "../../state/taskRunStore.js";
 import type { ThreadStateStore } from "../../state/threadState.js";
 import type { ToolRunner } from "../../tools/toolRunner.js";
 import { sendAsBot } from "../taskThreadMessaging.js";
+import { clipText as clip } from "../../util/clipText.js";
 
 const HISTORY_LIMIT = 10;
 const MAX_DISCORD_CHARS = 1900;
@@ -213,14 +214,6 @@ async function buildThreadRuntimeDetail(
   }
 
   return lines.join("\n");
-}
-
-function clip(text: string, max: number): string {
-  const t = text.trim();
-  if (t.length <= max) {
-    return t;
-  }
-  return `${t.slice(0, max - 1)}…`;
 }
 
 function parseRecentCompletedLimit(): number {

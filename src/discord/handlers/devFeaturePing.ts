@@ -4,18 +4,11 @@ import type { BotRegistry } from "../botRegistry.js";
 import type { DiscordHandlerServices } from "./messageCreate.js";
 import type { AgentRunContext } from "../../agents/types.js";
 import { manifestAuthorName, sendAsBot } from "../taskThreadMessaging.js";
+import { clipText as clip } from "../../util/clipText.js";
 import {
   hasExplicitLeadSweMention,
   messageAddressesLeadSwe,
 } from "./leadSweMention.js";
-
-function clip(text: string, max: number): string {
-  const t = text.trim();
-  if (t.length <= max) {
-    return t;
-  }
-  return `${t.slice(0, max - 1)}…`;
-}
 
 /** Remove <@id> mentions so the rest is the user’s request. */
 function stripDiscordMentions(raw: string): string {

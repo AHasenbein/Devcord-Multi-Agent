@@ -13,11 +13,15 @@ export type ChatCompletionParams = {
   messages: ChatMessage[];
   temperature?: number;
   maxTokens?: number;
+  /** Override global OPENROUTER_TIMEOUT_MS for this request (e.g. long codegen). */
+  timeoutMs?: number;
 };
 
 export type ChatCompletionResult = {
   content: string;
   raw: unknown;
+  /** First choice finish_reason when present (e.g. stop, length). */
+  finishReason?: string | null;
 };
 
 export class OpenRouterClient {
@@ -33,9 +37,10 @@ export class OpenRouterClient {
       throw new Error("OPENROUTER_API_KEY is not set.");
     }
 
-    const timeoutMs = Number.parseInt(process.env.OPENROUTER_TIMEOUT_MS ?? "25000", 10);
+    const globalTimeout = Number.parseInt(process.env.OPENROUTER_TIMEOUT_MS ?? "25000", 10);
+    const timeoutMs = params.timeoutMs ?? (Number.isFinite(globalTimeout) ? globalTimeout : 25_000);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Number.isFinite(timeoutMs) ? timeoutMs : 25000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     let res: Response;
     try {
@@ -58,7 +63,7 @@ export class OpenRouterClient {
       });
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
-        throw new Error(`OpenRouter timeout after ${timeoutMs}ms`);
+        throw new Error(`OpenRouter timeout after ${timeoutMs}ms (set OPENROUTER_TIMEOUT_MS or pass timeoutMs)`);
       }
       throw err;
     } finally {
@@ -72,7 +77,11 @@ export class OpenRouterClient {
 
     const raw: unknown = await res.json();
     const content = extractAssistantContent(raw);
-    return { content, raw };
+    const finishReason = extractFinishReason(raw);
+    if (!content.trim() && finishReason === "length") {
+      console.warn("[openrouter] empty assistant content with finish_reason=length — raise max_tokens or clip less aggressively");
+    }
+    return { content, raw, finishReason };
   }
 }
 
@@ -105,6 +114,22 @@ function normalizeMessageContent(value: unknown): string {
       .join("");
   }
   return "";
+}
+
+function extractFinishReason(json: unknown): string | null {
+  if (!json || typeof json !== "object") {
+    return null;
+  }
+  const choices = (json as { choices?: unknown }).choices;
+  if (!Array.isArray(choices) || choices.length === 0) {
+    return null;
+  }
+  const first = choices[0];
+  if (!first || typeof first !== "object") {
+    return null;
+  }
+  const fr = (first as { finish_reason?: unknown }).finish_reason;
+  return typeof fr === "string" ? fr : null;
 }
 
 function extractAssistantContent(json: unknown): string {

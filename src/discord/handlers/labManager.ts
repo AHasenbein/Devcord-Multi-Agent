@@ -24,6 +24,7 @@ import {
   sendTypingInTaskThread,
 } from "../taskThreadMessaging.js";
 import { messageAddressesLeadSwe } from "./leadSweMention.js";
+import { clipText as clip } from "../../util/clipText.js";
 
 const MANAGER_HISTORY_LIMIT = 10;
 const MAX_CLEAR_MESSAGES = 500;
@@ -43,14 +44,6 @@ export type LabManagerServices = StartTaskServices & {
   openRouter: OpenRouterClient;
   sessions: LabSessionStore;
 };
-
-function clip(text: string, max = 1800): string {
-  const t = text.trim();
-  if (t.length <= max) {
-    return t;
-  }
-  return `${t.slice(0, max - 1)}...`;
-}
 
 async function replyInLabScope(
   registry: BotRegistry,
@@ -1089,7 +1082,10 @@ export function createLabManagerHandler(
             : stripLabAddressingNoise(userPrompt),
         };
       }
-      const fallbackAck = clip(decisionRes.content || "I can help plan this. Tell me when to start building.");
+      const fallbackAck = clip(
+        decisionRes.content || "I can help plan this. Tell me when to start building.",
+        1800,
+      );
 
       if (!parsed) {
         services.sessions.upsertByOwner(

@@ -3,6 +3,13 @@ import type { AgentRunContext } from "../agents/types.js";
 import { resolveDevModelForPipeline, resolveModelForBot } from "../config/botsManifest.js";
 import { detectHighComputeIntent } from "../config/highCompute.js";
 import {
+  pipelineHandoffContentMaxChars,
+  pipelineHandoffMaxTokens,
+  pipelineQaContentMaxChars,
+  pipelineQaMaxTokens,
+  pipelineStepOpenRouterTimeoutMs,
+} from "../config/pipelineBudgets.js";
+import {
   manifestAuthorName,
   sendInTaskThread,
   sendTypingInTaskThread,
@@ -16,6 +23,7 @@ import {
   stopPreviewForWorkspace,
 } from "../tools/previewHost.js";
 import { runDevCodegen } from "./devCodeLoop.js";
+import { clipText as clip } from "../util/clipText.js";
 
 function stepDelayMs(): number {
   return Math.min(
@@ -26,14 +34,6 @@ function stepDelayMs(): number {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function clip(text: string, max = 1600): string {
-  const t = text.trim();
-  if (t.length <= max) {
-    return t;
-  }
-  return `${t.slice(0, max - 1)}...`;
 }
 
 export async function waitUntilRunnable(ctx: AgentRunContext, startedAt: number): Promise<"ok" | "cancelled" | "timeout"> {
@@ -66,6 +66,7 @@ async function maybeGenerate(
   roleInstruction: string,
   maxTokens: number,
   contentMax = 1400,
+  userContent?: string,
 ): Promise<string> {
   if (!ctx.openRouter.isConfigured()) {
     return "OpenRouter not configured. Using deterministic scaffold output for now.";
@@ -75,6 +76,7 @@ async function maybeGenerate(
     model,
     temperature: 0.2,
     maxTokens,
+    timeoutMs: pipelineStepOpenRouterTimeoutMs(),
     messages: [
       {
         role: "system",
@@ -82,7 +84,7 @@ async function maybeGenerate(
       },
       {
         role: "user",
-        content: `Task: ${ctx.taskDescription}`,
+        content: userContent ?? `Task:\n${ctx.taskDescription}`,
       },
     ],
   });
@@ -173,12 +175,17 @@ export class TaskPipeline {
         return;
       }
 
+      const qaUserPayload = [
+        `Task:\n${ctx.taskDescription}`,
+        `Dev implementation plan (Step 1 — review this against the task):\n${clip(devPlan, 6000)}`,
+      ].join("\n\n");
       const qaReview = await maybeGenerate(
         ctx,
         qaModel,
-        "You are QA bot. Review the proposed implementation and return: risks, improvements, and one test strategy.",
-        1200,
-        4000,
+        "You are QA bot. The block titled \"Dev implementation plan\" is the proposed approach. Review it against the task: concrete risks, improvements, and one test strategy. Reference the plan where relevant.",
+        pipelineQaMaxTokens(),
+        pipelineQaContentMaxChars(),
+        qaUserPayload,
       );
       await sendInTaskThread(ctx.registry, ctx.taskThread.id, "qa", {
         embeds: [
@@ -386,11 +393,21 @@ export class TaskPipeline {
         return;
       }
 
+      const handoffUserPayload = [
+        `Task:\n${ctx.taskDescription}`,
+        `Codegen: **${devResult.filesWritten}** file(s) written, **${devResult.commandsExecuted}** shell step(s), **${devResult.passesCompleted}** model pass(es).`,
+        `Workspace: \`${workspace}\``,
+        devResult.lastExecLog.trim()
+          ? `Command log (trimmed):\n${clip(devResult.lastExecLog, 3500)}`
+          : "(No shell output recorded.)",
+      ].join("\n\n");
       const wrap = await maybeGenerate(
         ctx,
         managerModel,
-        "You are Lead SWE. Provide a short handoff summary with current state and next actions.",
-        220,
+        "You are Lead SWE. Summarize what was built, the current state of the project, and concrete next actions. Use the codegen stats and command log below — do not invent files or commands that are not reflected there.",
+        pipelineHandoffMaxTokens(),
+        pipelineHandoffContentMaxChars(),
+        handoffUserPayload,
       );
       await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
         embeds: [
