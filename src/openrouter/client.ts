@@ -61,6 +61,37 @@ export class OpenRouterClient {
   }
 }
 
+/**
+ * OpenRouter / OpenAI-compatible responses may return `content` as a string **or**
+ * as an array of parts (e.g. `[{ type: "text", text: "..." }]`). Treat both as text.
+ */
+function normalizeMessageContent(value: unknown): string {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (value === null || value === undefined) {
+    return "";
+  }
+  if (Array.isArray(value)) {
+    return value
+      .map((part) => {
+        if (typeof part === "string") {
+          return part;
+        }
+        if (!part || typeof part !== "object") {
+          return "";
+        }
+        const p = part as Record<string, unknown>;
+        if (typeof p.text === "string") {
+          return p.text;
+        }
+        return "";
+      })
+      .join("");
+  }
+  return "";
+}
+
 function extractAssistantContent(json: unknown): string {
   if (!json || typeof json !== "object") {
     return "";
@@ -78,5 +109,5 @@ function extractAssistantContent(json: unknown): string {
     return "";
   }
   const content = (message as { content?: unknown }).content;
-  return typeof content === "string" ? content : "";
+  return normalizeMessageContent(content);
 }

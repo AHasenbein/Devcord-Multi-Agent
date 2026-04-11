@@ -17,12 +17,20 @@ async function main(): Promise<void> {
 
     registerDiscordHandlers(registry, config, { threadState, openRouter, pipeline });
 
+    console.log("[devcord] resolved env", {
+      cwd: process.cwd(),
+      taskChannelId: config.env.TASK_CHANNEL_ID,
+      questionAnswerChannelId: config.env.QUESTION_ANSWER_CHANNEL_ID ?? "(unset)",
+      questionAnswerBotId: config.env.QUESTION_ANSWER_BOT_ID ?? "qa",
+      qaTrace: process.env.QA_TRACE?.trim() === "1",
+    });
+
     if (!openRouter.isConfigured()) {
       console.warn("[openrouter] OPENROUTER_API_KEY is not set — LLM calls will fail until configured.");
     }
 
     await registry.loginAll();
-    console.log("[devcord] All bots logged in. Listening for !task ...");
+    console.log(`[devcord] All bots logged in (pid=${process.pid}). Listening for !task ...`);
   } catch (err) {
     if (err instanceof ZodError) {
       console.error("[config] Invalid environment or manifest-related input:");
