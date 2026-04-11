@@ -5,6 +5,8 @@ import type { LabSessionStore } from "../state/labSessionStore.js";
 import { createLabManagerHandler } from "./handlers/labManager.js";
 import { createQuestionAnswerHandler } from "./handlers/questionAnswer.js";
 import { createTaskControlHandler } from "./handlers/taskControl.js";
+import { createDevMentionFeatureHandler } from "./handlers/devFeaturePing.js";
+import { createManagerThreadAckHandler } from "./handlers/managerThreadAck.js";
 import { createTaskMessageHandler, type DiscordHandlerServices } from "./handlers/messageCreate.js";
 
 export function registerDiscordHandlers(
@@ -14,9 +16,14 @@ export function registerDiscordHandlers(
   sessions: LabSessionStore,
 ): void {
   const command = registry.getCommandBot();
+  const taskHandler = createTaskMessageHandler(registry, config, services);
+  const devMentionHandler = createDevMentionFeatureHandler(registry, config, services);
   // Avoid duplicate handlers when `tsx watch` reloads this module without tearing down the old client.
   command.client.removeAllListeners(Events.MessageCreate);
-  command.client.on(Events.MessageCreate, createTaskMessageHandler(registry, config, services));
+  command.client.on(Events.MessageCreate, async (message) => {
+    await taskHandler(message);
+    await devMentionHandler(message);
+  });
 
   const qaChannelId = config.env.QUESTION_ANSWER_CHANNEL_ID;
   if (qaChannelId) {
@@ -48,6 +55,7 @@ export function registerDiscordHandlers(
       sessions,
     });
     const taskControlHandler = createTaskControlHandler(registry, config, services);
+    const managerThreadAck = createManagerThreadAckHandler(registry, config, services.threadState);
 
     managerBot.client.removeAllListeners(Events.MessageCreate);
     managerBot.client.on(
@@ -55,6 +63,7 @@ export function registerDiscordHandlers(
       async (message) => {
         await taskControlHandler(message);
         await managerLabHandler(message);
+        await managerThreadAck(message);
       },
     );
     console.log(`[discord] Manager lab handler enabled: bot="${managerBotId}"`);

@@ -28,7 +28,7 @@ async function main(): Promise<void> {
       { threadState, taskRuns, openRouter, toolRunner, pipeline },
       labSessions,
     );
-    const statusScheduler = new ManagerStatusScheduler(registry, config, labSessions, openRouter);
+    const statusScheduler = new ManagerStatusScheduler(registry, config, labSessions, openRouter, taskRuns);
 
     console.log("[devcord] resolved env", {
       cwd: process.cwd(),

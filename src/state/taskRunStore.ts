@@ -116,6 +116,16 @@ export class TaskRunStore {
     run.updatedAt = Date.now();
   }
 
+  /** Set phase without bumping step budget (e.g. reopen for @mention follow-up). */
+  setPhaseQuiet(threadId: string, phase: TaskPhase): void {
+    const run = this.get(threadId);
+    if (!run) {
+      return;
+    }
+    run.phase = phase;
+    run.updatedAt = Date.now();
+  }
+
   addStepCount(threadId: string, delta: number): void {
     const run = this.get(threadId);
     if (!run || delta <= 0) {

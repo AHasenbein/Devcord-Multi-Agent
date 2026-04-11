@@ -4,6 +4,7 @@ import {
   ThreadAutoArchiveDuration,
   type Message,
   type TextChannel,
+  type ThreadChannel,
 } from "discord.js";
 import type { AgentRunContext } from "../agents/types.js";
 import type { AppConfig } from "../config/appConfig.js";
@@ -47,6 +48,18 @@ function truncateTitle(text: string, max = 90): string {
   return `${cleaned.slice(0, max - 1)}...`;
 }
 
+async function postFirstThreadMessage(registry: BotRegistry, thread: ThreadChannel): Promise<void> {
+  const managerId = process.env.LAB_MANAGER_BOT_ID ?? "manager";
+  const poster = registry.getBot(managerId) ?? registry.getCommandBot();
+  const ch = await poster.client.channels.fetch(thread.id);
+  if (!ch?.isTextBased() || !ch.isSendable()) {
+    return;
+  }
+  await ch.send({
+    content: "Let's get started on building the app!",
+  });
+}
+
 export async function startTaskFromLab(input: StartTaskInput): Promise<StartTaskResult> {
   const { registry, services, parentChannel, guildId, ownerUserId, taskDescription } = input;
   const thread = await parentChannel.threads.create({
@@ -80,6 +93,8 @@ export async function startTaskFromLab(input: StartTaskInput): Promise<StartTask
   } else {
     await parentChannel.send({ embeds: [ack] });
   }
+
+  await postFirstThreadMessage(registry, thread);
 
   const ctx: AgentRunContext = {
     registry,

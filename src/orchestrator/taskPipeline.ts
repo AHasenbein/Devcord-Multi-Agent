@@ -2,6 +2,11 @@ import { Colors, EmbedBuilder } from "discord.js";
 import type { AgentRunContext } from "../agents/types.js";
 import { resolveModelForBot } from "../config/botsManifest.js";
 import {
+  manifestAuthorName,
+  sendInTaskThread,
+  sendTypingInTaskThread,
+} from "../discord/taskThreadMessaging.js";
+import {
   hasBuildScript,
   hasPackageJson,
   runNpmBuildIfPresent,
@@ -11,7 +16,12 @@ import {
 } from "../tools/previewHost.js";
 import { runDevCodegen } from "./devCodeLoop.js";
 
-const STEP_DELAY_MS = 1000;
+function stepDelayMs(): number {
+  return Math.min(
+    5000,
+    Math.max(0, Number.parseInt(process.env.STEP_DELAY_MS ?? "350", 10) || 350),
+  );
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -25,7 +35,7 @@ function clip(text: string, max = 1600): string {
   return `${t.slice(0, max - 1)}...`;
 }
 
-async function waitUntilRunnable(ctx: AgentRunContext, startedAt: number): Promise<"ok" | "cancelled" | "timeout"> {
+export async function waitUntilRunnable(ctx: AgentRunContext, startedAt: number): Promise<"ok" | "cancelled" | "timeout"> {
   const maxWallMs = ctx.registry.getManifest() ? (process.env.TASK_MAX_WALL_MS ? Number(process.env.TASK_MAX_WALL_MS) : 300_000) : 300_000;
   const run = ctx.taskRuns.get(ctx.taskThread.id);
   if (!run) {
@@ -36,7 +46,7 @@ async function waitUntilRunnable(ctx: AgentRunContext, startedAt: number): Promi
     if (Date.now() - startedAt > maxWallMs) {
       return "timeout";
     }
-    await sleep(800);
+    await sleep(400);
   }
 
   if (run.cancelled) {
@@ -96,16 +106,18 @@ export class TaskPipeline {
     );
 
     const stepLimit = Number.parseInt(process.env.TASK_MAX_STEPS ?? "40", 10);
+    const managerBotId = process.env.LAB_MANAGER_BOT_ID ?? "manager";
 
     const dev = ctx.registry.getBot("dev")?.definition;
     const qa = ctx.registry.getBot("qa")?.definition;
-    const manager = ctx.registry.getBot(process.env.LAB_MANAGER_BOT_ID ?? "manager")?.definition;
+    const manager = ctx.registry.getBot(managerBotId)?.definition;
 
     const devModel = dev ? resolveModelForBot(dev, process.env) : "openai/gpt-4o-mini";
     const qaModel = qa ? resolveModelForBot(qa, process.env) : "openai/gpt-4o-mini";
     const managerModel = manager ? resolveModelForBot(manager, process.env) : "openai/gpt-4o-mini";
 
     try {
+      await sendTypingInTaskThread(ctx.registry, ctx.taskThread.id, "dev");
       if (run.stepCount > stepLimit) {
         throw new Error(`Task exceeded step budget (${stepLimit}) before start`);
       }
@@ -124,18 +136,18 @@ export class TaskPipeline {
         "You are Dev bot. Reply with a concise implementation plan in 3-6 bullets and include first coding milestone.",
         300,
       );
-      await ctx.taskThread.send({
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
         embeds: [
           new EmbedBuilder()
             .setColor(Colors.Blurple)
-            .setAuthor({ name: "Lead SWE" })
+            .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
             .setTitle("[Step 1/4] Dev plan")
             .setDescription(devPlan)
             .setFooter({ text: `model=${devModel}` }),
         ],
       });
 
-      await sleep(STEP_DELAY_MS);
+      await sleep(stepDelayMs());
       ctx.taskRuns.setPhase(ctx.taskThread.id, "qa_review");
       await ctx.taskRuns.persist();
       const gate2 = await waitUntilRunnable(ctx, startedAt);
@@ -151,18 +163,18 @@ export class TaskPipeline {
         260,
         4000,
       );
-      await ctx.taskThread.send({
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, "qa", {
         embeds: [
           new EmbedBuilder()
             .setColor(Colors.Orange)
-            .setAuthor({ name: "QA-BOT" })
+            .setAuthor({ name: manifestAuthorName(ctx.registry, "qa") })
             .setTitle("[Step 2/4] QA review")
             .setDescription(qaReview)
             .setFooter({ text: `model=${qaModel}` }),
         ],
       });
 
-      await sleep(STEP_DELAY_MS);
+      await sleep(stepDelayMs());
       const gate3 = await waitUntilRunnable(ctx, startedAt);
       if (gate3 !== "ok") {
         await this.postTermination(ctx, gate3);
@@ -182,11 +194,11 @@ export class TaskPipeline {
       }
       const { result: devResult } = codegen;
       const logExcerpt = clip(devResult.lastExecLog, 900);
-      await ctx.taskThread.send({
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
         embeds: [
           new EmbedBuilder()
             .setColor(Colors.Blue)
-            .setAuthor({ name: "Lead SWE" })
+            .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
             .setTitle("[Step 3/4] Dev codegen")
             .setDescription(
               devResult.filesWritten > 0 || devResult.commandsExecuted > 0
@@ -214,7 +226,7 @@ export class TaskPipeline {
       );
 
       if (ctx.toolRunner.getMode() === "noop") {
-        await ctx.taskThread.send({
+        await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.DarkButNotBlack)
@@ -225,7 +237,7 @@ export class TaskPipeline {
           ],
         });
       } else if (await hasPackageJson(workspace)) {
-        await ctx.taskThread.send({
+        await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Blurple)
@@ -235,10 +247,15 @@ export class TaskPipeline {
         });
         const inst = await runNpmInstall(ctx.toolRunner, workspace, installTimeout);
         if (inst.exitCode !== 0 && !inst.skipped) {
-          await ctx.taskThread.send(`npm install exited with code **${inst.exitCode}** — continuing if possible.`);
+          await sendInTaskThread(
+            ctx.registry,
+            ctx.taskThread.id,
+            "dev",
+            { content: `npm install exited with code **${inst.exitCode}** — continuing if possible.` },
+          );
         }
         if (await hasBuildScript(workspace)) {
-          await ctx.taskThread.send({
+          await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
             embeds: [
               new EmbedBuilder()
                 .setColor(Colors.Blurple)
@@ -248,12 +265,17 @@ export class TaskPipeline {
           });
           const build = await runNpmBuildIfPresent(ctx.toolRunner, workspace, buildTimeout);
           if (build.ran && build.exitCode !== 0 && !build.skipped) {
-            await ctx.taskThread.send(
-              `Build exited with code **${build.exitCode}** — serving whatever exists (e.g. static files).`,
+            await sendInTaskThread(
+              ctx.registry,
+              ctx.taskThread.id,
+              "dev",
+              {
+                content: `Build exited with code **${build.exitCode}** — serving whatever exists (e.g. static files).`,
+              },
             );
           }
         }
-        await ctx.taskThread.send({
+        await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Green)
@@ -263,7 +285,7 @@ export class TaskPipeline {
         });
         const preview = await startLocalStaticServer(ctx.toolRunner, workspace, ctx.taskThread.id);
         if (preview.ok) {
-          await ctx.taskThread.send({
+          await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
             embeds: [
               new EmbedBuilder()
                 .setColor(Colors.Green)
@@ -274,7 +296,7 @@ export class TaskPipeline {
             ],
           });
         } else {
-          await ctx.taskThread.send({
+          await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
             embeds: [
               new EmbedBuilder()
                 .setColor(Colors.Red)
@@ -284,7 +306,7 @@ export class TaskPipeline {
           });
         }
       } else {
-        await ctx.taskThread.send({
+        await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Green)
@@ -296,7 +318,7 @@ export class TaskPipeline {
         });
         const preview = await startLocalStaticServer(ctx.toolRunner, workspace, ctx.taskThread.id);
         if (preview.ok) {
-          await ctx.taskThread.send({
+          await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
             embeds: [
               new EmbedBuilder()
                 .setColor(Colors.Green)
@@ -307,7 +329,7 @@ export class TaskPipeline {
             ],
           });
         } else {
-          await ctx.taskThread.send({
+          await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
             embeds: [
               new EmbedBuilder()
                 .setColor(Colors.Red)
@@ -318,7 +340,7 @@ export class TaskPipeline {
         }
       }
 
-      await sleep(STEP_DELAY_MS);
+      await sleep(stepDelayMs());
       ctx.taskRuns.setPhase(ctx.taskThread.id, "manager_wrapup");
       await ctx.taskRuns.persist();
       const gate4 = await waitUntilRunnable(ctx, startedAt);
@@ -333,11 +355,11 @@ export class TaskPipeline {
         "You are Manager bot. Provide a short handoff summary with current state and next actions.",
         220,
       );
-      await ctx.taskThread.send({
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, managerBotId, {
         embeds: [
           new EmbedBuilder()
             .setColor(Colors.Gold)
-            .setAuthor({ name: "Lead-Bot" })
+            .setAuthor({ name: manifestAuthorName(ctx.registry, managerBotId) })
             .setTitle("[Step 4/4] Manager handoff")
             .setDescription(wrap)
             .setFooter({ text: `model=${managerModel}` }),
@@ -346,14 +368,27 @@ export class TaskPipeline {
 
       ctx.taskRuns.setPhase(ctx.taskThread.id, "done");
       await ctx.taskRuns.persist();
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, managerBotId, {
+        embeds: [
+          new EmbedBuilder()
+            .setColor(Colors.Green)
+            .setAuthor({ name: manifestAuthorName(ctx.registry, managerBotId) })
+            .setTitle("Task run complete")
+            .setDescription(
+              "Automatic **manager status** updates in this thread are paused until you ask for more work. **@Lead SWE** here for a follow-up, or use `!task` in the lab channel for a new project.",
+            ),
+        ],
+      });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       ctx.taskRuns.markError(ctx.taskThread.id, detail);
+      ctx.taskRuns.setPhaseQuiet(ctx.taskThread.id, "done");
       await ctx.taskRuns.persist();
-      await ctx.taskThread.send({
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, managerBotId, {
         embeds: [
           new EmbedBuilder()
             .setColor(Colors.Red)
+            .setAuthor({ name: manifestAuthorName(ctx.registry, managerBotId) })
             .setTitle("Task pipeline error")
             .setDescription(clip(detail, 3500)),
         ],
@@ -390,11 +425,131 @@ export class TaskPipeline {
     return ok;
   }
 
+  /**
+   * When the user @mentions Lead SWE in a task thread with a follow-up (feature / fix).
+   */
+  async applyFeatureRequest(ctx: AgentRunContext, featureText: string): Promise<void> {
+    const managerBotId = process.env.LAB_MANAGER_BOT_ID ?? "manager";
+    const run = ctx.taskRuns.get(ctx.taskThread.id);
+    if (!run || run.cancelled) {
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, managerBotId, {
+        embeds: [
+          new EmbedBuilder()
+            .setColor(Colors.Red)
+            .setAuthor({ name: manifestAuthorName(ctx.registry, managerBotId) })
+            .setTitle("Can't add a change")
+            .setDescription("This task run isn't active or was cancelled."),
+        ],
+      });
+      return;
+    }
+
+    const reopenStatusForFollowUp = run.phase === "done";
+    if (reopenStatusForFollowUp) {
+      ctx.taskRuns.setPhaseQuiet(ctx.taskThread.id, "dev_planning");
+      await ctx.taskRuns.persist();
+    }
+
+    await sendTypingInTaskThread(ctx.registry, ctx.taskThread.id, "dev");
+
+    const workspace =
+      run.workspacePath ?? (await ctx.toolRunner.initTaskWorkspace(ctx.taskThread.id));
+    ctx.taskRuns.setWorkspace(ctx.taskThread.id, workspace);
+    await ctx.taskRuns.persist();
+
+    const append = `\n\n## @Lead SWE follow-up (${new Date().toISOString()})\n${featureText}\n`;
+    const taskMdPath = `${workspace}/TASK.md`;
+    try {
+      const prev = await ctx.toolRunner.readText(taskMdPath);
+      await ctx.toolRunner.writeText(taskMdPath, prev + append);
+    } catch {
+      await ctx.toolRunner.writeText(
+        taskMdPath,
+        `# Task\n\n${ctx.taskDescription}${append}`,
+      );
+    }
+
+    const dev = ctx.registry.getBot("dev")?.definition;
+    const devModel = dev ? resolveModelForBot(dev, process.env) : "openai/gpt-4o-mini";
+    const featPasses = Math.min(
+      3,
+      Math.max(1, Number.parseInt(process.env.DEV_FEATURE_CODE_PASSES ?? "1", 10) || 1),
+    );
+
+    const featureStart = Date.now();
+    const codegen = await runDevCodegen(
+      ctx,
+      workspace,
+      devModel,
+      "Follow-up via @mention — minimal change; keep the rest working.",
+      () => waitUntilRunnable(ctx, featureStart),
+      { taskAugment: featureText, maxPasses: featPasses },
+    );
+
+    if (codegen.aborted !== false) {
+      if (reopenStatusForFollowUp) {
+        ctx.taskRuns.setPhaseQuiet(ctx.taskThread.id, "done");
+        await ctx.taskRuns.persist();
+      }
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
+        embeds: [
+          new EmbedBuilder()
+            .setColor(Colors.DarkOrange)
+            .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
+            .setTitle("Follow-up pass stopped")
+            .setDescription(
+              codegen.aborted === "cancelled" ? "Task was cancelled." : "Timed out during this pass.",
+            ),
+        ],
+      });
+      return;
+    }
+
+    const r = codegen.result;
+    const logExcerpt = clip(r.lastExecLog, 900);
+    await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
+      embeds: [
+        new EmbedBuilder()
+          .setColor(Colors.Blurple)
+          .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
+          .setTitle("@mention follow-up")
+          .setDescription(
+            `Passes **${r.passesCompleted}**, files **${r.filesWritten}**, shell steps **${r.commandsExecuted}**.`,
+          )
+          .addFields(
+            ...(logExcerpt
+              ? [{ name: "Command log (trimmed)", value: logExcerpt }]
+              : []),
+          ),
+      ],
+    });
+
+    if (reopenStatusForFollowUp) {
+      ctx.taskRuns.setPhaseQuiet(ctx.taskThread.id, "done");
+      await ctx.taskRuns.persist();
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, managerBotId, {
+        embeds: [
+          new EmbedBuilder()
+            .setColor(Colors.Green)
+            .setAuthor({ name: manifestAuthorName(ctx.registry, managerBotId) })
+            .setTitle("Follow-up complete")
+            .setDescription(
+              "Manager status updates are paused again until the next **@Lead SWE** request.",
+            ),
+        ],
+      });
+    }
+  }
+
   private async postTermination(ctx: AgentRunContext, reason: "cancelled" | "timeout"): Promise<void> {
-    await ctx.taskThread.send({
+    ctx.taskRuns.setPhaseQuiet(ctx.taskThread.id, "done");
+    await ctx.taskRuns.persist();
+    const managerBotId = process.env.LAB_MANAGER_BOT_ID ?? "manager";
+    await sendInTaskThread(ctx.registry, ctx.taskThread.id, managerBotId, {
       embeds: [
         new EmbedBuilder()
           .setColor(reason === "cancelled" ? Colors.Red : Colors.DarkOrange)
+          .setAuthor({ name: manifestAuthorName(ctx.registry, managerBotId) })
           .setTitle(reason === "cancelled" ? "Task cancelled" : "Task timed out")
           .setDescription(
             reason === "cancelled"

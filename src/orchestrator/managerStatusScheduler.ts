@@ -4,6 +4,7 @@ import { resolveModelForBot } from "../config/botsManifest.js";
 import type { BotRegistry } from "../discord/botRegistry.js";
 import type { OpenRouterClient } from "../openrouter/client.js";
 import type { LabSessionStore, LabSession } from "../state/labSessionStore.js";
+import type { TaskRunStore } from "../state/taskRunStore.js";
 
 function clip(text: string, max = 1500): string {
   const t = text.trim();
@@ -64,6 +65,7 @@ export class ManagerStatusScheduler {
     private readonly config: AppConfig,
     private readonly sessions: LabSessionStore,
     private readonly openRouter: OpenRouterClient,
+    private readonly taskRuns: TaskRunStore,
   ) {}
 
   start(): void {
@@ -114,6 +116,11 @@ export class ManagerStatusScheduler {
 
         const thread = await managerClient.channels.fetch(session.activeThreadId);
         if (!thread?.isThread()) {
+          continue;
+        }
+
+        const run = this.taskRuns.get(session.activeThreadId);
+        if (!run || run.cancelled || run.phase === "done") {
           continue;
         }
 

@@ -2,7 +2,7 @@
   "bots": [
     {
       "id": "dev",
-      "displayName": "Dev-Bot",
+      "displayName": "Lead SWE",
       "tokenEnvKey": "DISCORD_TOKEN_DEV",
       "clientIdEnvKey": "DISCORD_CLIENT_ID_DEV",
       "roles": ["developer"],
@@ -13,7 +13,7 @@
     },
     {
       "id": "qa",
-      "displayName": "Test-Bot",
+      "displayName": "QA-BOT",
       "tokenEnvKey": "DISCORD_TOKEN_QA",
       "clientIdEnvKey": "DISCORD_CLIENT_ID_QA",
       "roles": ["qa", "researcher"],
@@ -24,7 +24,7 @@
     },
     {
       "id": "manager",
-      "displayName": "Manager-Bot",
+      "displayName": "Lead-Bot",
       "tokenEnvKey": "DISCORD_TOKEN_MANAGER",
       "clientIdEnvKey": "DISCORD_CLIENT_ID_MANAGER",
       "roles": ["manager", "summarizer"],

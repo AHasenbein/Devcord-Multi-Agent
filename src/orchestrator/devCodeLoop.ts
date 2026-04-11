@@ -1,6 +1,7 @@
 import { join, normalize } from "node:path";
 import { z } from "zod";
 import type { AgentRunContext } from "../agents/types.js";
+import { sendInTaskThread } from "../discord/taskThreadMessaging.js";
 import type { ChatMessage } from "../openrouter/client.js";
 
 const fileEntrySchema = z.object({
@@ -19,6 +20,14 @@ export type DevCodegenResult = {
   filesWritten: number;
   commandsExecuted: number;
   lastExecLog: string;
+};
+
+/** Optional follow-up codegen (e.g. @Lead SWE feature ping). */
+export type DevCodegenOptions = {
+  /** Merged into the task prompt as an “addition / change” block. */
+  taskAugment?: string;
+  /** Cap codegen passes (default: use DEV_CODE_PASSES). */
+  maxPasses?: number;
 };
 
 function clip(text: string, max: number): string {
@@ -69,8 +78,8 @@ function readCodegenEnv(): {
   return { passes, maxTokens, execTimeoutMs };
 }
 
-function buildSystemPrompt(): string {
-  return [
+function buildSystemPrompt(isAugment: boolean): string {
+  const base = [
     "You are the Lead SWE (Dev bot). You must output ONLY valid JSON (no markdown fences, no prose outside JSON).",
     "Schema:",
     '{"files":[{"path":"relative/path/from/workspace","content":"file contents"}],"commands":["optional shell commands"],"summary":"one short paragraph"}',
@@ -79,7 +88,13 @@ function buildSystemPrompt(): string {
     "commands: optional. Only npm, npx, node, pnpm, yarn, or git (as allowlisted on the host). Keep commands non-interactive.",
     "If the task is trivial, a single index.html may be enough.",
     "For Vite/React: include package.json + vite.config + src; after npm run build the app serves from dist/ automatically.",
-  ].join(" ");
+  ];
+  if (isAugment) {
+    base.push(
+      "This run is a FOLLOW-UP: change only what’s needed for the new request; keep the rest of the project working.",
+    );
+  }
+  return base.join(" ");
 }
 
 function buildUserMessage(input: {
@@ -162,8 +177,18 @@ export async function runDevCodegen(
   devModel: string,
   qaReview: string,
   isRunnable: () => Promise<"ok" | "cancelled" | "timeout">,
+  options?: DevCodegenOptions,
 ): Promise<{ result: DevCodegenResult; aborted: "cancelled" | "timeout" | false }> {
-  const { passes, maxTokens, execTimeoutMs } = readCodegenEnv();
+  const env = readCodegenEnv();
+  const passes =
+    options?.maxPasses !== undefined
+      ? Math.min(5, Math.max(1, options.maxPasses))
+      : env.passes;
+  const { maxTokens, execTimeoutMs } = env;
+  const taskLine =
+    options?.taskAugment !== undefined && options.taskAugment.trim() !== ""
+      ? `${ctx.taskDescription}\n\n---\n**@mention addition / change:**\n${options.taskAugment.trim()}`
+      : ctx.taskDescription;
   const written = new Set<string>();
   let lastLog = "";
   let filesWritten = 0;
@@ -185,7 +210,7 @@ export async function runDevCodegen(
     }
 
     if (!ctx.openRouter.isConfigured()) {
-      const fb = fallbackStaticSite(ctx.taskDescription, workspace);
+      const fb = fallbackStaticSite(taskLine, workspace);
       await applyPayload(ctx, workspace, fb, execTimeoutMs, written, (fileDelta, cmdDelta) => {
         filesWritten += fileDelta;
         commandsExecuted += cmdDelta;
@@ -206,11 +231,11 @@ export async function runDevCodegen(
     }
 
     const messages: ChatMessage[] = [
-      { role: "system", content: buildSystemPrompt() },
+      { role: "system", content: buildSystemPrompt(Boolean(options?.taskAugment?.trim())) },
       {
         role: "user",
         content: buildUserMessage({
-          task: ctx.taskDescription,
+          task: taskLine,
           qaReview,
           passIndex: p,
           passTotal: passes,
@@ -222,7 +247,7 @@ export async function runDevCodegen(
 
     const raw = await callDevModel(ctx, devModel, messages, maxTokens);
     if (!raw.trim()) {
-      await ctx.taskThread.send({
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
         content: clip(`[Dev codegen] Empty model response on pass ${p + 1}.`, 1900),
       });
       break;
@@ -249,7 +274,7 @@ export async function runDevCodegen(
         const json = extractJsonObject(repair);
         parsed = codegenPayloadSchema.parse(JSON.parse(json) as unknown);
       } catch {
-        await ctx.taskThread.send({
+        await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
           content: clip(
             `[Dev codegen] Could not parse model JSON on pass ${p + 1}. Raw (truncated):\n${clip(raw, 1200)}`,
             1900,
@@ -271,7 +296,7 @@ export async function runDevCodegen(
     passesCompleted += 1;
 
     if (parsed.summary) {
-      await ctx.taskThread.send({
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
         content: clip(`[Dev — pass ${p + 1}/${passes}] ${parsed.summary}`, 1900),
       });
     }

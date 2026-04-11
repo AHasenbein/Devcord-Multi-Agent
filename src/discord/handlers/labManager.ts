@@ -19,8 +19,8 @@ import { startTaskFromLab } from "../../orchestrator/startTaskFromLab.js";
 
 const MANAGER_HISTORY_LIMIT = 10;
 const MAX_CLEAR_MESSAGES = 500;
-const DEV_HANDOFF_ACK_DELAY_MS = 1200;
-const DEV_THREAD_UPDATE_DELAY_MS = 900;
+const DEV_HANDOFF_ACK_DELAY_MS = Number.parseInt(process.env.DEV_HANDOFF_ACK_DELAY_MS ?? "450", 10) || 450;
+const DEV_THREAD_UPDATE_DELAY_MS = Number.parseInt(process.env.DEV_THREAD_UPDATE_DELAY_MS ?? "300", 10) || 300;
 
 type ManagerDecision = {
   action: "plan_reply" | "start_task";
