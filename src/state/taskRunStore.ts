@@ -92,6 +92,11 @@ export class TaskRunStore {
     return this.byThreadId.get(threadId);
   }
 
+  /** In-flight runs (for Q&A / status): not cancelled and not finished. */
+  listActiveRuns(): TaskRun[] {
+    return [...this.byThreadId.values()].filter((r) => !r.cancelled && r.phase !== "done");
+  }
+
   setWorkspace(threadId: string, workspacePath: string): void {
     const run = this.get(threadId);
     if (!run) {

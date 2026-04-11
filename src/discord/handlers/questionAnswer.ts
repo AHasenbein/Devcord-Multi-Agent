@@ -1,8 +1,10 @@
 import { ChannelType, Colors, EmbedBuilder, type Message } from "discord.js";
 import type { AppConfig } from "../../config/appConfig.js";
 import { resolveModelForBot } from "../../config/botsManifest.js";
-import type { RegisteredBot } from "../botRegistry.js";
+import type { BotRegistry, RegisteredBot } from "../botRegistry.js";
 import type { ChatMessage, OpenRouterClient } from "../../openrouter/client.js";
+import type { TaskRunStore } from "../../state/taskRunStore.js";
+import type { ThreadStateStore } from "../../state/threadState.js";
 
 const HISTORY_LIMIT = 10;
 const MAX_DISCORD_CHARS = 1900;
@@ -12,15 +14,55 @@ const qaMessageDedupe = new Set<string>();
 
 export type QuestionAnswerServices = {
   openRouter: OpenRouterClient;
+  registry: BotRegistry;
+  taskRuns: TaskRunStore;
+  threadState: ThreadStateStore;
 };
 
-const SYSTEM_PROMPT = [
-  "You are the Q&A bot in a Discord server.",
+const SYSTEM_PROMPT_BASE = [
+  "You are the Q&A bot for an engineering pod on Discord.",
   "Answer clearly in 2–5 short sentences unless the user explicitly asks for more depth.",
-  "If you lack enough information, ask one focused follow-up question.",
+  "A LIVE CONTEXT block is appended to your instructions on every message — it lists real bot identities and current task-run state from this host. Trust it for questions about which bot is which, whether SWE/Dev is busy, and what task text is associated with a run.",
+  "SWE / Lead SWE / Dev-Bot refer to the same bot (manifest id usually `dev`). Lead-Bot / Manager is the manager bot. You are the QA bot.",
+  "If the user asks the Manager to confirm something, say they should ask **Lead-Bot** in the **lab channel** (see LIVE CONTEXT for the channel id): Manager reads that channel and task threads; this Q&A channel only receives snapshots below, not live Discord thread messages.",
+  "If LIVE CONTEXT shows no active runs, say no in-flight task appears in saved state (or the process just started).",
   "Do not claim you read files or repositories unless that context is provided in the conversation.",
   "Use normal English spacing: a single space between every word, and a space after punctuation before the next sentence (never output run-ons like Texasis).",
 ].join(" ");
+
+function buildLiveContextBlock(
+  config: AppConfig,
+  services: QuestionAnswerServices,
+): string {
+  const lines: string[] = [];
+  lines.push(`Lab / task channel id: \`${config.env.TASK_CHANNEL_ID}\` (use !task and Manager planning here).`);
+  lines.push("Bots (from manifest; tags are current if connected):");
+  for (const { definition, client } of services.registry.listBots()) {
+    const tag = client.user?.tag ?? "(client not ready)";
+    lines.push(
+      `- **${definition.displayName}** — manifest \`${definition.id}\`, Discord **${tag}**, roles: ${definition.roles.join(", ") || "—"}`,
+    );
+  }
+  const active = services.taskRuns.listActiveRuns();
+  if (active.length === 0) {
+    lines.push("Active task runs (host persisted state): **none** — nothing in queued/dev_planning/qa_review/manager_wrapup that isn’t done or cancelled.");
+  } else {
+    lines.push(`Active task runs (${active.length}, from task-runs store on this host):`);
+    const cap = 12;
+    for (const run of active.slice(0, cap)) {
+      const tr = services.threadState.getThread(run.threadId);
+      const preview = clip(tr?.taskPreview ?? run.taskDescription, 220);
+      const pause = run.paused ? "paused" : "running";
+      lines.push(
+        `- Thread \`${run.threadId}\`: phase **${run.phase}**, ${pause}, owner <@${run.ownerUserId}> — ${preview}`,
+      );
+    }
+    if (active.length > cap) {
+      lines.push(`…and ${active.length - cap} more (truncated).`);
+    }
+  }
+  return lines.join("\n");
+}
 
 function clip(text: string, max: number): string {
   const t = text.trim();
@@ -172,10 +214,12 @@ export function createQuestionAnswerHandler(
         }
       }
 
-      const messages: ChatMessage[] = [
-        { role: "system", content: SYSTEM_PROMPT },
-        ...transcript,
-      ];
+      const live = buildLiveContextBlock(config, services);
+      const systemPrompt = clip(
+        `${SYSTEM_PROMPT_BASE}\n\n---\nLIVE CONTEXT (authoritative for this host):\n${live}\n---`,
+        12_000,
+      );
+      const messages: ChatMessage[] = [{ role: "system", content: systemPrompt }, ...transcript];
 
       const { content, raw } = await services.openRouter.chatCompletion({
         model,

@@ -135,11 +135,15 @@ function shouldTrigger(
 
 function isClearChatIntent(text: string): boolean {
   const t = text.trim().toLowerCase();
+  if (/\bdon'?t\s+clear\b/.test(t)) {
+    return false;
+  }
   return (
     t.includes("clear all messages in this chat") ||
     t.includes("clear all messages in this channel") ||
     t.includes("clear this chat") ||
-    t.includes("clear this channel")
+    t.includes("clear this channel") ||
+    /\bclear\s+chat\b/.test(t)
   );
 }
 
@@ -147,10 +151,15 @@ type ThreadDeleteScope = "current" | "all_active_lab" | undefined;
 
 function getThreadDeleteScope(text: string): ThreadDeleteScope {
   const t = text.trim().toLowerCase();
+  if (/\bdon'?t\s+(delete|remove)\b/.test(t)) {
+    return undefined;
+  }
   if (
     t.includes("delete this thread") ||
     t.includes("delete current thread") ||
-    t.includes("remove this thread")
+    t.includes("remove this thread") ||
+    /\b(delete|remove)\s+the\s+thread\b/.test(t) ||
+    /\b(delete|remove)\s+thread\b/.test(t)
   ) {
     return "current";
   }
@@ -177,13 +186,14 @@ function isGenericBuildIntent(text: string): boolean {
   return /\b(let'?s make|make an app|build an app|create an app|make a website|build a website)\b/i.test(text);
 }
 
-/** Natural-language cancel (e.g. "manager bot let's cancel this task") */
+/** Natural-language cancel (e.g. "lead bot cancel task", "cancel this task") */
 function isCancelTaskIntent(text: string): boolean {
   const t = text.trim().toLowerCase();
   if (/\bdon'?t\s+cancel\b/.test(t) || /\bdo not\s+cancel\b/.test(t)) {
     return false;
   }
   return (
+    /\bcancel\s+task\b/.test(t) ||
     /\bcancel\s+this\s+task\b/.test(t) ||
     /\bcancel\s+the\s+task\b/.test(t) ||
     /\b(stop|abort)\s+(this\s+|the\s+)?task\b/.test(t) ||
@@ -331,7 +341,15 @@ export function createLabManagerHandler(
 
     const clearIntent = isClearChatIntent(userPrompt);
     const addressedAlias = message.mentions.users.has(managerUserId) || isAddressedToManagerAlias(userPrompt);
-    if (!shouldTrigger(message, managerUserId, triggerMode, phrasePrefix) && !addressedAlias) {
+    /** In a lab task thread, allow cancel/delete-current without saying “lead bot”. */
+    const threadPriorityIntent =
+      inLabTaskThread &&
+      (isCancelTaskIntent(userPrompt) || getThreadDeleteScope(userPrompt) === "current");
+    if (
+      !shouldTrigger(message, managerUserId, triggerMode, phrasePrefix) &&
+      !addressedAlias &&
+      !threadPriorityIntent
+    ) {
       return;
     }
 
@@ -398,7 +416,36 @@ export function createLabManagerHandler(
     }
 
     const threadDeleteScope = getThreadDeleteScope(userPrompt);
-    if (threadDeleteScope && addressedAlias) {
+    if (threadDeleteScope) {
+      if (threadDeleteScope === "all_active_lab" && !addressedAlias) {
+        await message.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Orange)
+              .setTitle("Address Lead-Bot")
+              .setDescription("To delete **all** lab threads, mention me or say **lead bot** so we know it’s intentional."),
+          ],
+        });
+        return;
+      }
+      if (
+        threadDeleteScope === "current" &&
+        !addressedAlias &&
+        !(inLabTaskThread && message.channel.isThread())
+      ) {
+        await message.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Orange)
+              .setTitle("Delete this thread")
+              .setDescription(
+                "Mention me or say **lead bot delete thread**, or run **delete thread** from inside the thread.",
+              ),
+          ],
+        });
+        return;
+      }
+
       const canRequesterManageThreads =
         message.member?.permissions.has(PermissionsBitField.Flags.ManageThreads) ?? false;
       if (!canRequesterManageThreads) {
@@ -496,6 +543,20 @@ export function createLabManagerHandler(
     }
 
     if (isCancelTaskIntent(userPrompt)) {
+      if (inLabChannel && !inLabTaskThread && !addressedAlias) {
+        if (triggerMode === "all") {
+          await message.reply({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(Colors.Orange)
+                .setTitle("Cancel from lab")
+                .setDescription("Mention me or say **lead bot cancel task** so I know to cancel your run."),
+            ],
+          });
+        }
+        return;
+      }
+
       const labChannelId = config.env.TASK_CHANNEL_ID;
       let targetThreadId: string | undefined;
       if (inLabTaskThread && message.channel.isThread()) {
@@ -518,7 +579,38 @@ export function createLabManagerHandler(
         return;
       }
 
-      const threadChannel = await managerBot.client.channels.fetch(targetThreadId);
+      let threadChannel: Awaited<ReturnType<typeof managerBot.client.channels.fetch>> | null = null;
+      try {
+        threadChannel = await managerBot.client.channels.fetch(targetThreadId);
+      } catch {
+        const stale = services.sessions.getByOwner(message.guildId, labChannelId, message.author.id);
+        if (stale?.activeThreadId === targetThreadId) {
+          services.sessions.upsertByOwner(message.guildId, labChannelId, message.author.id, (current) => {
+            if (!current) {
+              throw new Error("session missing after getByOwner");
+            }
+            return {
+              ...current,
+              phase: "planning",
+              activeThreadId: undefined,
+              updatedAt: new Date().toISOString(),
+            };
+          });
+          await services.sessions.persist();
+        }
+        await message.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Red)
+              .setTitle("Task thread missing")
+              .setDescription(
+                "That thread no longer exists or isn’t visible to the bot (often after a delete). I cleared your saved task link — start fresh when you’re ready.",
+              ),
+          ],
+        });
+        return;
+      }
+
       if (!threadChannel?.isThread()) {
         await message.reply({
           embeds: [

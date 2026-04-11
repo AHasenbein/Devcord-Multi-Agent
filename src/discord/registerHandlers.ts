@@ -28,7 +28,12 @@ export function registerDiscordHandlers(
     qaBot.client.removeAllListeners(Events.MessageCreate);
     qaBot.client.on(
       Events.MessageCreate,
-      createQuestionAnswerHandler(config, { openRouter: services.openRouter }, qaBot),
+      createQuestionAnswerHandler(config, {
+        openRouter: services.openRouter,
+        registry,
+        taskRuns: services.taskRuns,
+        threadState: services.threadState,
+      }, qaBot),
     );
     console.log(`[discord] Q&A enabled: bot="${qaBotId}" channel=${qaChannelId}`);
   } else {
