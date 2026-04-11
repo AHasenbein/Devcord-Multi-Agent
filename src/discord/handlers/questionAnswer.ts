@@ -2,8 +2,11 @@ import { join } from "node:path";
 import { ChannelType, type Message } from "discord.js";
 import type { AppConfig } from "../../config/appConfig.js";
 import { resolveModelForBot } from "../../config/botsManifest.js";
+import { detectHighComputeIntent } from "../../config/highCompute.js";
+import { qaMaxOutputTokens, qaOpenRouterTimeoutMs } from "../../config/pipelineBudgets.js";
 import type { BotRegistry, RegisteredBot } from "../botRegistry.js";
 import type { ChatMessage, OpenRouterClient } from "../../openrouter/client.js";
+import type { LabSessionStore } from "../../state/labSessionStore.js";
 import type { TaskRunStore } from "../../state/taskRunStore.js";
 import type { ThreadStateStore } from "../../state/threadState.js";
 import type { ToolRunner } from "../../tools/toolRunner.js";
@@ -22,6 +25,7 @@ export type QuestionAnswerServices = {
   taskRuns: TaskRunStore;
   threadState: ThreadStateStore;
   toolRunner: ToolRunner;
+  labSessions: LabSessionStore;
 };
 
 const SYSTEM_PROMPT_BASE = [
@@ -36,6 +40,9 @@ const SYSTEM_PROMPT_BASE = [
   "If the user asks the Manager to confirm something, say they should ask **Lead-Bot** in the **lab channel** (see LIVE CONTEXT for the channel id): Lead-Bot reads that channel; **Lead SWE** (dev bot) is who posts in **task threads** for builds and follow-ups.",
   "If LIVE CONTEXT shows no active runs, say no in-flight task appears in saved state (or the process just started) — recent completed projects may still be listed separately.",
   "Do not claim you read files or repositories beyond what LIVE CONTEXT provides.",
+  "The ORCHESTRATION block explains host paths, tool-runner mode, and what each task **phase** means — use it for “what step are we on?” and why npm or preview might not run.",
+  "When LAB SESSIONS (planning in lab channel) is present, it reflects saved lab-channel planner state (draft specs, awaiting a reply from Lead-Bot) — distinct from task-thread **TaskRun** rows.",
+  "If LIVE CONTEXT shows **noop** tool mode or **paused** runs, explain those constraints instead of assuming commands ran.",
   "Use normal English spacing: a single space between every word, and a space after punctuation before the next sentence (never output run-ons like Texasis).",
 ].join(" ");
 
@@ -61,15 +68,100 @@ function buildDelegateHandoffContent(devUserId: string | undefined): string {
   return "That's a programming question — **Lead SWE** will reply next with the technical answer.";
 }
 
+function buildOrchestrationSection(services: QuestionAnswerServices): string {
+  const root = services.toolRunner.getRoot();
+  const mode = services.toolRunner.getMode();
+  const modeHelp =
+    mode === "noop"
+      ? "Codegen may still write files, but **shell** steps (npm install, build, preview) are skipped unless you set allowlist."
+      : "Allowlisted npm/npx/node/git may run under CODE_WORK_ROOT for installs and local preview.";
+  return [
+    `CODE_WORK_ROOT: \`${root}\``,
+    `TOOLRUNNER_EXEC_MODE: **${mode}** — ${modeHelp}`,
+    "Typical **task thread** pipeline: **dev_planning** (plan embed) → **qa_review** (QA embed) → Lead SWE **codegen** (JSON + optional commands) → local preview when allowlisted → **manager_wrapup** (handoff) → **done**.",
+    "Roles: **Lead-Bot** (manager) handles **lab text channel** planning; **Lead SWE** (dev) posts implementation steps inside **task threads**; **!task** in the lab channel (command bot) starts a new thread and pipeline.",
+    "Task-run **phase** glossary (from persisted task-runs):",
+    "- **queued**: run row created; pipeline is starting.",
+    "- **dev_planning**: Step 1 — implementation plan being generated in the thread.",
+    "- **qa_review**: Step 2 posted; Step 3 codegen / preview may still be running before handoff (phase stays here until wrap-up).",
+    "- **manager_wrapup**: Step 4 — handoff summary.",
+    "- **done**: terminal complete. **paused** / **cancelled** are flags on the run (see active list).",
+  ].join("\n");
+}
+
+function parseQaLabSessionsMax(): number {
+  const n = Number.parseInt(process.env.QA_LAB_SESSIONS_MAX ?? "8", 10);
+  return Number.isFinite(n) && n >= 0 ? Math.min(n, 30) : 8;
+}
+
+function parseQaReadmeExcerptChars(): number {
+  const n = Number.parseInt(process.env.QA_README_EXCERPT_CHARS ?? "700", 10);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 10_000) : 700;
+}
+
+function buildLabSessionsSection(
+  services: QuestionAnswerServices,
+  guildId: string,
+  labChannelId: string,
+): string | undefined {
+  const sessions = services.labSessions.listByLabChannel(guildId, labChannelId);
+  if (sessions.length === 0) {
+    return undefined;
+  }
+  const planning = sessions.filter((s) => s.phase === "planning").length;
+  const active = sessions.filter((s) => s.phase === "active").length;
+  const max = parseQaLabSessionsMax();
+  const lines: string[] = [
+    `Planning vs active: **${planning}** planning, **${active}** active (lab-sessions store on this host).`,
+  ];
+  for (const s of sessions.slice(0, max)) {
+    const draft = clip(s.draftSpec, 120);
+    lines.push(
+      `- \`${s.sessionId}\` **${s.phase}** awaitingPlanningReply=${Boolean(s.awaitingPlanningReply)} activeThread=\`${s.activeThreadId ?? "—"}\` — ${draft || "(empty draft)"}`,
+    );
+  }
+  if (sessions.length > max) {
+    lines.push(`…and ${sessions.length - max} more session(s) not listed.`);
+  }
+  return lines.join("\n");
+}
+
+function taskPhaseExplanation(phase: string): string {
+  switch (phase) {
+    case "queued":
+      return "Run is queued — the pipeline is starting.";
+    case "dev_planning":
+      return "Step 1/4: dev plan step — LLM drafting the implementation plan in this thread.";
+    case "qa_review":
+      return "Step 2/4 done or Step 3 in progress — QA review exists; codegen / preview may still be running before the handoff.";
+    case "manager_wrapup":
+      return "Step 4/4 — generating the handoff summary.";
+    case "done":
+      return "Run finished (or marked done).";
+    default:
+      return "Unknown phase label.";
+  }
+}
+
+type LiveContextBlockOptions = {
+  threadRuntimeDetail?: string;
+  channelRunSnapshots?: string;
+  recentCompletedDigest?: string;
+  guildId?: string;
+};
+
 function buildLiveContextBlock(
   config: AppConfig,
   services: QuestionAnswerServices,
-  threadRuntimeDetail?: string,
-  channelRunSnapshots?: string,
-  recentCompletedDigest?: string,
+  opts: LiveContextBlockOptions = {},
 ): string {
+  const { threadRuntimeDetail, channelRunSnapshots, recentCompletedDigest, guildId } = opts;
   const lines: string[] = [];
   lines.push(`Lab / task channel id: \`${config.env.TASK_CHANNEL_ID}\` (use !task and Manager planning here).`);
+  lines.push("");
+  lines.push("---");
+  lines.push("ORCHESTRATION (this host — how the pod runs here):");
+  lines.push(buildOrchestrationSection(services));
   lines.push("Bots (from manifest; tags are current if connected):");
   for (const { definition, client } of services.registry.listBots()) {
     const tag = client.user?.tag ?? "(client not ready)";
@@ -93,6 +185,15 @@ function buildLiveContextBlock(
     }
     if (active.length > cap) {
       lines.push(`…and ${active.length - cap} more (truncated).`);
+    }
+  }
+  if (guildId) {
+    const labSec = buildLabSessionsSection(services, guildId, config.env.TASK_CHANNEL_ID);
+    if (labSec) {
+      lines.push("");
+      lines.push("---");
+      lines.push("LAB SESSIONS (planning in lab channel — draft specs per user, from lab-sessions store):");
+      lines.push(labSec);
     }
   }
   if (recentCompletedDigest?.trim()) {
@@ -167,7 +268,9 @@ async function buildThreadRuntimeDetail(
 
   const run = services.taskRuns.get(threadId);
   if (run) {
-    lines.push(`Run phase: **${run.phase}**`);
+    lines.push(`Run phase: **${run.phase}** — ${taskPhaseExplanation(run.phase)}`);
+    lines.push(`Pipeline step counter: **${run.stepCount}**`);
+    lines.push(`Run last updated (host): ${new Date(run.updatedAt).toISOString()}`);
     lines.push(`Paused: ${run.paused ? "yes" : "no"}`);
     lines.push(`Cancelled: ${run.cancelled ? "yes" : "no"}`);
     lines.push(`Workspace path on host: \`${run.workspacePath ?? "(not set yet)"}\``);
@@ -196,9 +299,18 @@ async function buildThreadRuntimeDetail(
     }
     try {
       const taskMd = await services.toolRunner.readText(`${ws}/TASK.md`);
+      if (detectHighComputeIntent(taskMd)) {
+        lines.push("TASK.md includes a **high compute** request (user asked for stronger/longer model work).");
+      }
       lines.push(`TASK.md excerpt:\n${clip(taskMd, 2500)}`);
     } catch {
       lines.push("TASK.md missing or unreadable.");
+    }
+    try {
+      const readme = await services.toolRunner.readText(join(ws, "README.md"));
+      lines.push(`README.md excerpt:\n${clip(readme, parseQaReadmeExcerptChars())}`);
+    } catch {
+      /* optional */
     }
 
     let indexHtmlRaw: string | undefined;
@@ -500,6 +612,7 @@ async function classifyProgrammingQuestionForDelegation(
       model: classifierModel,
       temperature: 0,
       maxTokens: 8,
+      timeoutMs: 30_000,
       messages: [
         {
           role: "system",
@@ -691,7 +804,7 @@ export function createQuestionAnswerHandler(
         if (m.author.bot && m.author.id !== qaUserId) {
           continue;
         }
-        const clipped = clip(text, 1500);
+        const clipped = clip(text, 2000);
         if (m.author.id === qaUserId) {
           transcript.push({ role: "assistant", content: clipped });
         } else {
@@ -702,16 +815,15 @@ export function createQuestionAnswerHandler(
         }
       }
 
-      const live = buildLiveContextBlock(
-        config,
-        services,
+      const live = buildLiveContextBlock(config, services, {
         threadRuntimeDetail,
         channelRunSnapshots,
         recentCompletedDigest,
-      );
+        guildId: message.guildId ?? undefined,
+      });
       const systemPrompt = clip(
         `${SYSTEM_PROMPT_BASE}\n\n---\nLIVE CONTEXT (authoritative for this host):\n${live}\n---`,
-        12_000,
+        14_000,
       );
       const messages: ChatMessage[] = [{ role: "system", content: systemPrompt }, ...transcript];
 
@@ -742,7 +854,7 @@ export function createQuestionAnswerHandler(
         );
         const devSystem = clip(
           `${DELEGATED_DEV_QA_SYSTEM}\n\n---\nLIVE CONTEXT (authoritative for this host):\n${live}\n---`,
-          12_000,
+          14_000,
         );
         // Do not pass full channel transcript — old topics (e.g. BST) pollute the answer for a new question (e.g. merge sort).
         const devMessages: ChatMessage[] = [
@@ -757,6 +869,7 @@ export function createQuestionAnswerHandler(
           messages: devMessages,
           temperature: 0.2,
           maxTokens: delegateMax,
+          timeoutMs: qaOpenRouterTimeoutMs(),
         });
         const devText = devRes.content?.trim() ?? "";
         if (!devText) {
@@ -791,7 +904,8 @@ export function createQuestionAnswerHandler(
         model,
         messages,
         temperature: 0.2,
-        maxTokens: 512,
+        maxTokens: qaMaxOutputTokens(),
+        timeoutMs: qaOpenRouterTimeoutMs(),
       });
 
       const stripped = content.trim();

@@ -42,6 +42,7 @@ export function registerDiscordHandlers(
         taskRuns: services.taskRuns,
         threadState: services.threadState,
         toolRunner: services.toolRunner,
+        labSessions: sessions,
       }, qaBot),
     );
     console.log(
