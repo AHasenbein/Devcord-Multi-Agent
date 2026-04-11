@@ -1,4 +1,4 @@
-import { ChannelType, Colors, EmbedBuilder, type Message } from "discord.js";
+import { ChannelType, type Message } from "discord.js";
 import type { AppConfig } from "../../config/appConfig.js";
 import { resolveModelForBot } from "../../config/botsManifest.js";
 import type { BotRegistry, RegisteredBot } from "../botRegistry.js";
@@ -6,6 +6,7 @@ import type { ChatMessage, OpenRouterClient } from "../../openrouter/client.js";
 import type { TaskRunStore } from "../../state/taskRunStore.js";
 import type { ThreadStateStore } from "../../state/threadState.js";
 import type { ToolRunner } from "../../tools/toolRunner.js";
+import { sendAsBot } from "../taskThreadMessaging.js";
 
 const HISTORY_LIMIT = 10;
 const MAX_DISCORD_CHARS = 1900;
@@ -32,6 +33,28 @@ const SYSTEM_PROMPT_BASE = [
   "Do not claim you read files or repositories unless that context is provided in the conversation.",
   "Use normal English spacing: a single space between every word, and a space after punctuation before the next sentence (never output run-ons like Texasis).",
 ].join(" ");
+
+/** When Q&A delegates to Lead SWE for programming questions in the dedicated Q&A channel. */
+const DELEGATED_DEV_QA_SYSTEM = [
+  "You are Lead SWE (SWE / Dev bot). You are answering in the pod’s Q&A text channel.",
+  "The QA bot has already told the user they are looping you in — your message is the technical answer only.",
+  "The user’s question is programming or computer science (code, algorithms, data structures, debugging, languages, APIs, tools).",
+  "Answer ONLY the question in the user message below. Do not answer unrelated topics (e.g. do not dump prior examples like BST unless this question asks for them).",
+  "Answer directly. Use fenced markdown code blocks when showing code. Be concise unless the question needs depth.",
+  "The LIVE CONTEXT block may list active tasks and dependency hints — use it when relevant.",
+].join(" ");
+
+/** QA handoff line before Lead SWE answers. Override with QA_DELEGATE_HANDOFF using `{mention}` for the dev bot user id. */
+function buildDelegateHandoffContent(devUserId: string | undefined): string {
+  const tpl = process.env.QA_DELEGATE_HANDOFF?.trim();
+  if (tpl && devUserId) {
+    return tpl.replaceAll("{mention}", `<@${devUserId}>`).slice(0, 1900);
+  }
+  if (devUserId) {
+    return `That's a programming question — let's ask **Lead SWE** <@${devUserId}> to answer it below.`;
+  }
+  return "That's a programming question — **Lead SWE** will reply next with the technical answer.";
+}
 
 function buildLiveContextBlock(
   config: AppConfig,
@@ -178,6 +201,52 @@ function clip(text: string, max: number): string {
   return `${t.slice(0, max - 1)}…`;
 }
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Discord message content max is 2000; split long answers into multiple posts. */
+function chunkDiscordContent(text: string, max = 2000): string[] {
+  if (text.length <= max) {
+    return [text];
+  }
+  const chunks: string[] = [];
+  for (let i = 0; i < text.length; i += max) {
+    chunks.push(text.slice(i, i + max));
+  }
+  return chunks;
+}
+
+/**
+ * Cheap gate: programming / CS questions go to the dev model in the Q&A channel.
+ * Defaults to GENERAL on failure so the QA bot still answers.
+ */
+async function classifyProgrammingQuestionForDelegation(
+  openRouter: OpenRouterClient,
+  classifierModel: string,
+  userLine: string,
+): Promise<boolean> {
+  try {
+    const res = await openRouter.chatCompletion({
+      model: classifierModel,
+      temperature: 0,
+      maxTokens: 8,
+      messages: [
+        {
+          role: "system",
+          content:
+            "Reply with exactly one word. CODE if the user asks a programming, software engineering, or computer science question (code, algorithms, data structures, debugging, languages, frameworks, tools, complexity). GENERAL for everything else including bot roles, project status only, or non-technical chat.",
+        },
+        { role: "user", content: clip(userLine, 1500) },
+      ],
+    });
+    const s = (res.content ?? "").trim().toUpperCase();
+    return s.startsWith("CODE");
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Best-effort cleanup for small models that occasionally glue words / sentences.
  * Keeps rules conservative to avoid mangling intentional tokens.
@@ -294,11 +363,8 @@ export function createQuestionAnswerHandler(
     if (!prompt) {
       if (inTrackedTaskThread && message.mentions.users.has(qaUserId)) {
         await message.reply({
-          embeds: [
-            new EmbedBuilder()
-              .setColor(Colors.Blurple)
-              .setDescription("Ask something specific — e.g. **?**what stack is this using? or add text after **@me**."),
-          ],
+          content:
+            "Ask something specific — e.g. **?**what stack is this using? or add text after **@me**.",
         });
       } else {
         console.log(
@@ -321,12 +387,7 @@ export function createQuestionAnswerHandler(
     try {
       if (!services.openRouter.isConfigured()) {
         await message.reply({
-          embeds: [
-            new EmbedBuilder()
-              .setColor(Colors.Red)
-              .setTitle("OpenRouter not configured")
-              .setDescription("Set `OPENROUTER_API_KEY` in `.env` and restart the bot."),
-          ],
+          content: "**OpenRouter not configured** — set `OPENROUTER_API_KEY` in `.env` and restart the bot.",
         });
         return;
       }
@@ -377,6 +438,78 @@ export function createQuestionAnswerHandler(
       );
       const messages: ChatMessage[] = [{ role: "system", content: systemPrompt }, ...transcript];
 
+      const delegateCodeEnabled =
+        inQaChannel && !inTrackedTaskThread && process.env.QA_DELEGATE_CODE_QUESTIONS !== "0";
+      const devBot = services.registry.getBot("dev");
+      let delegateToDev = false;
+      if (delegateCodeEnabled && devBot) {
+        delegateToDev = await classifyProgrammingQuestionForDelegation(
+          services.openRouter,
+          model,
+          prompt,
+        );
+      }
+
+      if (delegateToDev && devBot) {
+        const devUserId = devBot.client.user?.id;
+        const handoff = buildDelegateHandoffContent(devUserId);
+        await message.reply({
+          content: handoff,
+          ...(devUserId ? { allowedMentions: { users: [devUserId] } } : {}),
+        });
+
+        const devModel = resolveModelForBot(devBot.definition, process.env);
+        const delegateMax = Math.min(
+          4096,
+          Math.max(256, Number.parseInt(process.env.QA_DELEGATE_MAX_TOKENS ?? "900", 10) || 900),
+        );
+        const devSystem = clip(
+          `${DELEGATED_DEV_QA_SYSTEM}\n\n---\nLIVE CONTEXT (authoritative for this host):\n${live}\n---`,
+          12_000,
+        );
+        // Do not pass full channel transcript — old topics (e.g. BST) pollute the answer for a new question (e.g. merge sort).
+        const devMessages: ChatMessage[] = [
+          { role: "system", content: devSystem },
+          {
+            role: "user",
+            content: clip(`Answer this question only:\n\n${prompt}`, 6000),
+          },
+        ];
+        const devRes = await services.openRouter.chatCompletion({
+          model: devModel,
+          messages: devMessages,
+          temperature: 0.2,
+          maxTokens: delegateMax,
+        });
+        const devText = devRes.content?.trim() ?? "";
+        if (!devText) {
+          console.warn("[qa] delegated dev model returned empty; falling back to QA", { messageId: message.id });
+        } else {
+          const staggerMs = Math.min(
+            5000,
+            Math.max(0, Number.parseInt(process.env.QA_DELEGATE_STAGGER_MS ?? "400", 10) || 400),
+          );
+          if (staggerMs > 0) {
+            await delay(staggerMs);
+          }
+          const answer = normalizeAssistantSpacing(devText);
+          const chunks = chunkDiscordContent(clip(answer, 20_000));
+          for (let i = 0; i < chunks.length; i++) {
+            await sendAsBot(services.registry, message.channel.id, "dev", {
+              ...(i === 0 ? { reply: { messageReference: message } } : {}),
+              content: chunks[i],
+            });
+          }
+          console.log("[qa] handoff + dev reply (delegated)", {
+            messageId: message.id,
+            devModel,
+            answerLength: answer.length,
+            staggerMs,
+          });
+          return;
+        }
+      }
+
       const { content, raw } = await services.openRouter.chatCompletion({
         model,
         messages,
@@ -396,14 +529,8 @@ export function createQuestionAnswerHandler(
         const finishReason = firstChoice?.finish_reason;
         console.warn("[qa] empty assistant content", { model, finishReason });
         await message.reply({
-          embeds: [
-            new EmbedBuilder()
-              .setColor(Colors.Red)
-              .setTitle("No answer text returned")
-              .setDescription(
-                "The model responded with an empty message (this can happen on free endpoints when overloaded or filtered). Try again in a few seconds, or ask a shorter question.",
-              ),
-          ],
+          content:
+            "No answer text returned — the model responded empty (often when overloaded or filtered). Try again in a few seconds, or ask a shorter question.",
         });
         return;
       }
@@ -415,12 +542,7 @@ export function createQuestionAnswerHandler(
       const detail = err instanceof Error ? err.message : String(err);
       console.error("[qa] OpenRouter or Discord reply failed", { messageId: message.id, detail });
       await message.reply({
-        embeds: [
-          new EmbedBuilder()
-            .setColor(Colors.Red)
-            .setTitle("Q&A failed")
-            .setDescription(clip(detail, 3500)),
-        ],
+        content: clip(`Q&A failed: ${detail}`, 2000),
       });
     } finally {
       qaMessageDedupe.delete(message.id);

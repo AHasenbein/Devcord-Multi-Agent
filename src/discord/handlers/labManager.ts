@@ -141,15 +141,24 @@ function shouldTrigger(
 
 function isClearChatIntent(text: string): boolean {
   const t = text.trim().toLowerCase();
-  if (/\bdon'?t\s+clear\b/.test(t)) {
+  if (/\bdon'?t\s+(clear|delete|remove)\b/.test(t) || /\bdo not\s+(clear|delete|remove)\b/.test(t)) {
     return false;
   }
   return (
     t.includes("clear all messages in this chat") ||
     t.includes("clear all messages in this channel") ||
+    t.includes("delete all messages in this chat") ||
+    t.includes("delete all messages in this channel") ||
+    t.includes("remove all messages in this chat") ||
+    t.includes("remove all messages in this channel") ||
     t.includes("clear this chat") ||
     t.includes("clear this channel") ||
-    /\bclear\s+chat\b/.test(t)
+    t.includes("delete this chat") ||
+    t.includes("delete this channel") ||
+    t.includes("remove this chat") ||
+    t.includes("remove this channel") ||
+    /\b(clear|delete|remove)\s+chat\b/.test(t) ||
+    /\b(clear|delete|remove)\s+channel\b/.test(t)
   );
 }
 
@@ -157,15 +166,17 @@ type ThreadDeleteScope = "current" | "all_active_lab" | undefined;
 
 function getThreadDeleteScope(text: string): ThreadDeleteScope {
   const t = text.trim().toLowerCase();
-  if (/\bdon'?t\s+(delete|remove)\b/.test(t)) {
+  if (/\bdon'?t\s+(delete|remove|clear)\b/.test(t) || /\bdo not\s+(delete|remove|clear)\b/.test(t)) {
     return undefined;
   }
   if (
     t.includes("delete this thread") ||
     t.includes("delete current thread") ||
     t.includes("remove this thread") ||
-    /\b(delete|remove)\s+the\s+thread\b/.test(t) ||
-    /\b(delete|remove)\s+thread\b/.test(t)
+    t.includes("clear this thread") ||
+    t.includes("clear current thread") ||
+    /\b(delete|remove|clear)\s+the\s+thread\b/.test(t) ||
+    /\b(delete|remove|clear)\s+thread\b/.test(t)
   ) {
     return "current";
   }
@@ -173,7 +184,9 @@ function getThreadDeleteScope(text: string): ThreadDeleteScope {
     t.includes("delete all current discord threads") ||
     t.includes("delete all current threads") ||
     t.includes("delete all threads") ||
-    t.includes("remove all threads")
+    t.includes("remove all threads") ||
+    t.includes("clear all threads") ||
+    t.includes("clear all current threads")
   ) {
     return "all_active_lab";
   }
@@ -225,16 +238,22 @@ function isGenericBuildIntent(text: string): boolean {
   return /\b(let'?s make|make an app|build an app|create an app|make a website|build a website)\b/i.test(text);
 }
 
-/** Natural-language cancel (e.g. "lead bot cancel task", "cancel this task") */
+/** Natural-language cancel (e.g. "lead bot cancel task", "clear task", "delete this task") */
 function isCancelTaskIntent(text: string): boolean {
   const t = text.trim().toLowerCase();
-  if (/\bdon'?t\s+cancel\b/.test(t) || /\bdo not\s+cancel\b/.test(t)) {
+  if (
+    /\bdon'?t\s+(cancel|clear|delete|remove|stop)\b/.test(t) ||
+    /\bdo not\s+(cancel|clear|delete|remove|stop)\b/.test(t)
+  ) {
     return false;
   }
   return (
     /\bcancel\s+task\b/.test(t) ||
     /\bcancel\s+this\s+task\b/.test(t) ||
     /\bcancel\s+the\s+task\b/.test(t) ||
+    /\b(clear|delete|remove)\s+task\b/.test(t) ||
+    /\b(clear|delete|remove)\s+this\s+task\b/.test(t) ||
+    /\b(clear|delete|remove)\s+the\s+task\b/.test(t) ||
     /\b(stop|abort)\s+(this\s+|the\s+)?task\b/.test(t) ||
     /\b(?:let'?s|lets)\s+cancel\b/.test(t) ||
     /\bcancel\s+(it|now)\b/.test(t)

@@ -69,9 +69,14 @@ export function registerDiscordHandlers(
     managerBot.client.on(
       Events.MessageCreate,
       async (message) => {
-        await taskControlHandler(message);
-        await managerLabHandler(message);
-        await managerThreadAck(message);
+        try {
+          await taskControlHandler(message);
+          await managerLabHandler(message);
+          await managerThreadAck(message);
+        } catch (err) {
+          const detail = err instanceof Error ? err.stack ?? err.message : String(err);
+          console.error("[discord] manager MessageCreate handler", detail);
+        }
       },
     );
     console.log(`[discord] Manager lab handler enabled: bot="${managerBotId}"`);

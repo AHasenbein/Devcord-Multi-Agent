@@ -31,6 +31,9 @@ export function createManagerThreadAckHandler(
     if (message.author.bot || !message.inGuild()) {
       return;
     }
+    if (!message.channel) {
+      return;
+    }
     if (!message.channel.isThread()) {
       return;
     }
