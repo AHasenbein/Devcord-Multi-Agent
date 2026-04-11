@@ -51,12 +51,29 @@ export function createQuestionAnswerHandler(
     if (message.channelId !== channelId) {
       return;
     }
+
+    const preview = clip(message.content.replace(/\s+/g, " "), 120);
+    console.log("[qa] message", {
+      messageId: message.id,
+      channelId: message.channelId,
+      channelType: message.channel.type,
+      authorId: message.author.id,
+      authorTag: message.author.tag,
+      contentLength: message.content.length,
+      preview: preview || "(empty)",
+    });
+
     if (message.channel.type !== ChannelType.GuildText) {
+      console.log("[qa] skip: channel is not GuildText", { channelType: message.channel.type });
       return;
     }
 
     const prompt = message.content.trim();
     if (!prompt) {
+      console.log(
+        "[qa] skip: empty text after trim (often Message Content Intent off for this bot app)",
+        { rawLength: message.content.length },
+      );
       return;
     }
 
@@ -73,6 +90,8 @@ export function createQuestionAnswerHandler(
     }
 
     try {
+      const model = resolveModelForBot(qaBot.definition, process.env);
+      console.log("[qa] calling OpenRouter", { model });
       await message.channel.sendTyping();
 
       const recent = await message.channel.messages.fetch({ limit: HISTORY_LIMIT });
@@ -105,7 +124,6 @@ export function createQuestionAnswerHandler(
         ...transcript,
       ];
 
-      const model = resolveModelForBot(qaBot.definition, process.env);
       const { content } = await services.openRouter.chatCompletion({
         model,
         messages,
@@ -115,8 +133,10 @@ export function createQuestionAnswerHandler(
 
       const answer = clip(content || "(empty model response)", MAX_DISCORD_CHARS);
       await message.reply(answer);
+      console.log("[qa] replied", { messageId: message.id, answerLength: answer.length });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
+      console.error("[qa] OpenRouter or Discord reply failed", { messageId: message.id, detail });
       await message.reply({
         embeds: [
           new EmbedBuilder()
