@@ -14,7 +14,7 @@ import { TaskPipeline } from "./taskPipeline.js";
 import type { TaskRunStore } from "../state/taskRunStore.js";
 import type { ThreadStateStore } from "../state/threadState.js";
 import type { ToolRunner } from "../tools/toolRunner.js";
-import { manifestAuthorName, sendInTaskThread } from "../discord/taskThreadMessaging.js";
+import { manifestAuthorName, sendAsBot, sendInTaskThread } from "../discord/taskThreadMessaging.js";
 
 export type StartTaskServices = {
   threadState: ThreadStateStore;
@@ -50,13 +50,12 @@ function truncateTitle(text: string, max = 90): string {
 }
 
 async function postFirstThreadMessage(registry: BotRegistry, thread: ThreadChannel): Promise<void> {
-  const managerId = process.env.LAB_MANAGER_BOT_ID ?? "manager";
   try {
-    await sendInTaskThread(registry, thread.id, managerId, {
+    await sendInTaskThread(registry, thread.id, "dev", {
       embeds: [
         new EmbedBuilder()
           .setColor(Colors.Green)
-          .setAuthor({ name: manifestAuthorName(registry, managerId) })
+          .setAuthor({ name: manifestAuthorName(registry, "dev") })
           .setTitle("Kickoff")
           .setDescription("Let's get started on building the app!"),
       ],
@@ -68,24 +67,6 @@ async function postFirstThreadMessage(registry: BotRegistry, thread: ThreadChann
 
 export async function startTaskFromLab(input: StartTaskInput): Promise<StartTaskResult> {
   const { registry, services, parentChannel, guildId, ownerUserId, taskDescription } = input;
-  // #region agent log
-  fetch("http://127.0.0.1:7462/ingest/33e61020-da19-4d46-87cb-22153dc65e67", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "aa1cf6" },
-    body: JSON.stringify({
-      sessionId: "aa1cf6",
-      hypothesisId: "D",
-      location: "startTaskFromLab.ts:entry",
-      message: "thread name source",
-      data: {
-        reason: input.reason ?? "",
-        titleForThread: truncateTitle(taskDescription),
-        taskDescriptionHead: taskDescription.slice(0, 280),
-      },
-      timestamp: Date.now(),
-    }),
-  }).catch(() => {});
-  // #endregion
   const thread = await parentChannel.threads.create({
     name: truncateTitle(taskDescription),
     autoArchiveDuration: ThreadAutoArchiveDuration.OneDay,
@@ -113,7 +94,12 @@ export async function startTaskFromLab(input: StartTaskInput): Promise<StartTask
     );
 
   if (input.replyToMessage) {
-    await input.replyToMessage.reply({ embeds: [ack] });
+    const replyBotId =
+      input.replyToMessage.channel.isThread() ? "dev" : (process.env.LAB_MANAGER_BOT_ID ?? "manager");
+    await sendAsBot(registry, input.replyToMessage.channel.id, replyBotId, {
+      reply: { messageReference: input.replyToMessage },
+      embeds: [ack],
+    });
   } else {
     await parentChannel.send({ embeds: [ack] });
   }

@@ -17,7 +17,7 @@ const PHRASES = [
 ];
 
 /**
- * Short manager (Lead-Bot) acknowledgments when users chat in a tracked task thread.
+ * Short Lead SWE acknowledgments when users chat in a tracked task thread.
  * Cooldown per thread to avoid spamming.
  */
 export function createManagerThreadAckHandler(
@@ -25,8 +25,6 @@ export function createManagerThreadAckHandler(
   config: AppConfig,
   threadState: ThreadStateStore,
 ): (message: Message) => Promise<void> {
-  const managerBotId = config.env.LAB_MANAGER_BOT_ID ?? "manager";
-
   return async (message: Message) => {
     if (message.author.bot || !message.inGuild()) {
       return;
@@ -73,7 +71,7 @@ export function createManagerThreadAckHandler(
 
     const line = PHRASES[Math.floor(Math.random() * PHRASES.length)]!;
     try {
-      await sendInTaskThread(registry, message.channel.id, managerBotId, {
+      await sendInTaskThread(registry, message.channel.id, "dev", {
         reply: { messageReference: message },
         embeds: [
           new EmbedBuilder()

@@ -4,6 +4,10 @@ import type { BotRegistry } from "../botRegistry.js";
 import type { DiscordHandlerServices } from "./messageCreate.js";
 import type { AgentRunContext } from "../../agents/types.js";
 import { manifestAuthorName, sendAsBot } from "../taskThreadMessaging.js";
+import {
+  hasExplicitLeadSweMention,
+  messageAddressesLeadSwe,
+} from "./leadSweMention.js";
 
 function clip(text: string, max: number): string {
   const t = text.trim();
@@ -16,6 +20,18 @@ function clip(text: string, max: number): string {
 /** Remove <@id> mentions so the rest is the user’s request. */
 function stripDiscordMentions(raw: string): string {
   return raw.replace(/<@!?\d+>/g, "").trim();
+}
+
+/** Short thanks / ack without a work request — reply-to-Leadswe only (no @). */
+function isTrivialReplyAck(body: string): boolean {
+  const t = body.trim().toLowerCase();
+  if (t.length === 0) {
+    return true;
+  }
+  if (t.length > 48) {
+    return false;
+  }
+  return /^(thanks?|thank you|ty|thx|tnx|ok\.?|k\.?|np|nice|great|perfect|sounds good|got it|cool|👍|🙏)+[!.\s]*$/u.test(t);
 }
 
 function buildTaskThreadContext(
@@ -42,24 +58,6 @@ function buildTaskThreadContext(
   };
 }
 
-function mentionsLeadSwe(registry: BotRegistry, message: Message): boolean {
-  const ids = new Set<string>();
-  const cmd = registry.getCommandBot().client.user?.id;
-  if (cmd) {
-    ids.add(cmd);
-  }
-  const dev = registry.getBot("dev")?.client.user?.id;
-  if (dev) {
-    ids.add(dev);
-  }
-  for (const id of ids) {
-    if (message.mentions.users.has(id)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function canRequestInThread(message: Message): boolean {
   if (!message.channel.isThread()) {
     return false;
@@ -70,7 +68,7 @@ function canRequestInThread(message: Message): boolean {
 }
 
 /**
- * When Lead SWE (command / dev bot) is @mentioned with text, run a follow-up codegen pass in task threads.
+ * When Lead SWE (command / dev bot) is @mentioned or replied to with text, run a follow-up codegen pass in task threads.
  */
 export function createDevMentionFeatureHandler(
   registry: BotRegistry,
@@ -89,22 +87,37 @@ export function createDevMentionFeatureHandler(
       return;
     }
 
-    if (!mentionsLeadSwe(registry, message)) {
+    if (!messageAddressesLeadSwe(registry, message)) {
       return;
     }
 
-    const body = stripDiscordMentions(message.content);
+    const explicitMention = hasExplicitLeadSweMention(registry, message);
+    const replyOnly = !explicitMention;
+
+    const rawContent = message.content ?? "";
+    const body = stripDiscordMentions(rawContent);
+
+    if (replyOnly && message.attachments.size > 0 && !body.trim()) {
+      return;
+    }
+
+    if (replyOnly && isTrivialReplyAck(body)) {
+      return;
+    }
+
     if (!body || body.length < 2) {
-      await sendAsBot(registry, message.channel.id, "dev", {
-        reply: { messageReference: message },
-        embeds: [
-          new EmbedBuilder()
-            .setColor(Colors.Orange)
-            .setAuthor({ name: manifestAuthorName(registry, "dev") })
-            .setTitle("Need details")
-            .setDescription("What should I add or change? Put it in the **same message** as your @ mention."),
-        ],
-      });
+      if (explicitMention) {
+        await sendAsBot(registry, message.channel.id, "dev", {
+          reply: { messageReference: message },
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Orange)
+              .setAuthor({ name: manifestAuthorName(registry, "dev") })
+              .setTitle("Need details")
+              .setDescription("What should I add or change? Put it in the **same message** as your @ mention."),
+          ],
+        });
+      }
       return;
     }
 

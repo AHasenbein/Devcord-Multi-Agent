@@ -72,6 +72,23 @@ export function resolveModelForBot(bot: BotDefinition, env: NodeJS.ProcessEnv): 
   return bot.defaultOpenRouterModel;
 }
 
+/**
+ * Dev model for task pipeline / codegen. When `highCompute`, prefers OPENROUTER_MODEL_DEV_HIGH_COMPUTE when set.
+ */
+export function resolveDevModelForPipeline(
+  dev: BotDefinition | undefined,
+  env: NodeJS.ProcessEnv,
+  highCompute: boolean,
+): string {
+  if (highCompute) {
+    const hc = env.OPENROUTER_MODEL_DEV_HIGH_COMPUTE?.trim();
+    if (hc) {
+      return hc;
+    }
+  }
+  return dev ? resolveModelForBot(dev, env) : "openai/gpt-4o-mini";
+}
+
 export const appEnvSchema = z.object({
   TASK_CHANNEL_ID: snowflake,
   UPDATES_CHANNEL_ID: snowflake.optional(),

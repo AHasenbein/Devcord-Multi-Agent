@@ -4,6 +4,7 @@ import {
   EmbedBuilder,
   PermissionsBitField,
   type Message,
+  type MessageReplyOptions,
   type TextChannel,
   type ThreadChannel,
 } from "discord.js";
@@ -16,10 +17,18 @@ import type { LabSessionStore } from "../../state/labSessionStore.js";
 import { buildLabSessionId } from "../../state/labSessionStore.js";
 import type { StartTaskServices } from "../../orchestrator/startTaskFromLab.js";
 import { startTaskFromLab } from "../../orchestrator/startTaskFromLab.js";
-import { manifestAuthorName, sendAsBot, sendInTaskThread } from "../taskThreadMessaging.js";
+import {
+  manifestAuthorName,
+  sendAsBot,
+  sendInTaskThread,
+  sendTypingInTaskThread,
+} from "../taskThreadMessaging.js";
+import { messageAddressesLeadSwe } from "./leadSweMention.js";
 
 const MANAGER_HISTORY_LIMIT = 10;
 const MAX_CLEAR_MESSAGES = 500;
+/** In lab task threads, user-facing replies post as Lead SWE (dev), not Lead-Bot (manager). */
+const TASK_THREAD_REPLY_BOT_ID = "dev";
 const DEV_HANDOFF_ACK_DELAY_MS = Number.parseInt(process.env.DEV_HANDOFF_ACK_DELAY_MS ?? "450", 10) || 450;
 const DEV_THREAD_UPDATE_DELAY_MS = Number.parseInt(process.env.DEV_THREAD_UPDATE_DELAY_MS ?? "300", 10) || 300;
 
@@ -43,16 +52,51 @@ function clip(text: string, max = 1800): string {
   return `${t.slice(0, max - 1)}...`;
 }
 
-async function safeReply(message: Message, content: string): Promise<void> {
-  const body = clip(content, 1800) || "I hit an unexpected reply issue. Please try again.";
-  const embed = new EmbedBuilder().setColor(Colors.Gold).setDescription(body);
-  try {
-    await message.reply({ embeds: [embed] });
-  } catch {
-    if (message.channel.isTextBased() && message.channel.isSendable()) {
-      await message.channel.send({ embeds: [embed] });
+async function replyInLabScope(
+  registry: BotRegistry,
+  message: Message,
+  inLabTaskThread: boolean,
+  options: MessageReplyOptions,
+): Promise<void> {
+  if (inLabTaskThread) {
+    try {
+      await sendAsBot(registry, message.channel.id, TASK_THREAD_REPLY_BOT_ID, {
+        embeds: options.embeds,
+        content: options.content,
+        allowedMentions: options.allowedMentions,
+        reply: { messageReference: message },
+      });
+    } catch {
+      try {
+        await sendAsBot(registry, message.channel.id, TASK_THREAD_REPLY_BOT_ID, {
+          embeds: options.embeds,
+          content: options.content,
+          allowedMentions: options.allowedMentions,
+        });
+      } catch {
+        // ignore
+      }
+    }
+  } else {
+    try {
+      await message.reply(options);
+    } catch {
+      if (message.channel.isTextBased() && message.channel.isSendable()) {
+        await message.channel.send(options);
+      }
     }
   }
+}
+
+async function safeReply(
+  registry: BotRegistry,
+  message: Message,
+  content: string,
+  inLabTaskThread: boolean,
+): Promise<void> {
+  const body = clip(content, 1800) || "I hit an unexpected reply issue. Please try again.";
+  const embed = new EmbedBuilder().setColor(Colors.Gold).setDescription(body);
+  await replyInLabScope(registry, message, inLabTaskThread, { embeds: [embed] });
 }
 
 async function sendDevKickoffAck(
@@ -86,7 +130,7 @@ async function sendDevThreadStartUpdate(registry: BotRegistry, threadId: string)
           .setAuthor({ name: manifestAuthorName(registry, "dev") })
           .setTitle("Live updates")
           .setDescription(
-            "Watch this thread for **Step 1/4–4/4** posts (Dev → QA → codegen → Manager) as the run progresses.",
+            "Watch this thread for **Step 1/4–4/4** posts (Dev → QA → codegen → Lead SWE handoff) as the run progresses.",
           ),
       ],
     });
@@ -583,28 +627,6 @@ export function createLabManagerHandler(
       sessionForFollowUp?.phase === "planning" &&
       sessionForFollowUp.awaitingPlanningReply === true;
 
-    // #region agent log
-    fetch("http://127.0.0.1:7462/ingest/33e61020-da19-4d46-87cb-22153dc65e67", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "aa1cf6" },
-      body: JSON.stringify({
-        sessionId: "aa1cf6",
-        hypothesisId: "E",
-        location: "labManager.ts:followUpGate",
-        message: "manager routing",
-        data: {
-          labPlanningFollowUp,
-          phase: sessionForFollowUp?.phase,
-          awaitingPlanningReply: sessionForFollowUp?.awaitingPlanningReply,
-          draftSpecLen: sessionForFollowUp?.draftSpec?.length ?? 0,
-          draftSpecHead: sessionForFollowUp?.draftSpec?.slice(0, 120) ?? "",
-          userPromptHead: userPrompt.slice(0, 120),
-        },
-        timestamp: Date.now(),
-      }),
-    }).catch(() => {});
-    // #endregion
-
     if (
       !shouldTrigger(message, managerUserId, triggerMode, phrasePrefix) &&
       !addressedToManager &&
@@ -614,17 +636,23 @@ export function createLabManagerHandler(
       return;
     }
 
+    if (inLabScope && !threadPriorityIntent && messageAddressesLeadSwe(registry, message)) {
+      return;
+    }
+
     if (inLabChannel && !inLabTaskThread && isCasualGreetingOnly(userPrompt)) {
       await safeReply(
+        registry,
         message,
         "Hey! What do you want to build or explore? (If an old idea is still stuck in context, say **delete task** or **clear plan** in the lab and I’ll reset.)",
+        false,
       );
       return;
     }
 
     if (clearIntent) {
       if (message.channel.type !== ChannelType.GuildText) {
-        await message.reply({
+        await replyInLabScope(registry, message, inLabTaskThread, {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Red)
@@ -638,7 +666,7 @@ export function createLabManagerHandler(
       const canRequesterManage =
         message.member?.permissions.has(PermissionsBitField.Flags.ManageMessages) ?? false;
       if (!canRequesterManage) {
-        await message.reply({
+        await replyInLabScope(registry, message, inLabTaskThread, {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Red)
@@ -654,7 +682,7 @@ export function createLabManagerHandler(
           ?.permissionsIn(message.channel)
           .has(PermissionsBitField.Flags.ManageMessages) ?? false;
       if (!botCanManage) {
-        await message.reply({
+        await replyInLabScope(registry, message, inLabTaskThread, {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Red)
@@ -687,7 +715,7 @@ export function createLabManagerHandler(
     const threadDeleteScope = getThreadDeleteScope(userPrompt);
     if (threadDeleteScope) {
       if (threadDeleteScope === "all_active_lab" && !addressedToManager) {
-        await message.reply({
+        await replyInLabScope(registry, message, inLabTaskThread, {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Orange)
@@ -702,7 +730,7 @@ export function createLabManagerHandler(
         !addressedToManager &&
         !(inLabTaskThread && message.channel.isThread())
       ) {
-        await message.reply({
+        await replyInLabScope(registry, message, inLabTaskThread, {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Orange)
@@ -718,7 +746,7 @@ export function createLabManagerHandler(
       const canRequesterManageThreads =
         message.member?.permissions.has(PermissionsBitField.Flags.ManageThreads) ?? false;
       if (!canRequesterManageThreads) {
-        await message.reply({
+        await replyInLabScope(registry, message, inLabTaskThread, {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Red)
@@ -734,7 +762,7 @@ export function createLabManagerHandler(
           ?.permissionsIn(message.channel)
           .has(PermissionsBitField.Flags.ManageThreads) ?? false;
       if (!botCanManageThreads) {
-        await message.reply({
+        await replyInLabScope(registry, message, inLabTaskThread, {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Red)
@@ -747,7 +775,7 @@ export function createLabManagerHandler(
 
       if (threadDeleteScope === "current") {
         if (!message.channel.isThread()) {
-          await message.reply({
+          await replyInLabScope(registry, message, inLabTaskThread, {
             embeds: [
               new EmbedBuilder()
                 .setColor(Colors.Red)
@@ -775,7 +803,7 @@ export function createLabManagerHandler(
       }
 
       if (message.channel.type !== ChannelType.GuildText) {
-        await message.reply({
+        await replyInLabScope(registry, message, inLabTaskThread, {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Red)
@@ -813,7 +841,7 @@ export function createLabManagerHandler(
 
     if (isCancelTaskIntent(userPrompt)) {
       if (inLabChannel && !inLabTaskThread && !addressedToManager && triggerMode !== "all") {
-        await message.reply({
+        await replyInLabScope(registry, message, inLabTaskThread, {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Orange)
@@ -851,7 +879,7 @@ export function createLabManagerHandler(
           };
         });
         await services.sessions.persist();
-        await message.reply({
+        await replyInLabScope(registry, message, inLabTaskThread, {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Green)
@@ -885,7 +913,7 @@ export function createLabManagerHandler(
           });
           await services.sessions.persist();
         }
-        await message.reply({
+        await replyInLabScope(registry, message, inLabTaskThread, {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Red)
@@ -899,7 +927,7 @@ export function createLabManagerHandler(
       }
 
       if (!threadChannel?.isThread()) {
-        await message.reply({
+        await replyInLabScope(registry, message, inLabTaskThread, {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Red)
@@ -911,7 +939,7 @@ export function createLabManagerHandler(
       }
 
       if (!canControlTaskInThread(message, threadChannel)) {
-        await message.reply({
+        await replyInLabScope(registry, message, inLabTaskThread, {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Red)
@@ -926,7 +954,7 @@ export function createLabManagerHandler(
 
       const ctx = buildAgentContextForThread(registry, services, threadChannel);
       if (!ctx) {
-        await message.reply({
+        await replyInLabScope(registry, message, inLabTaskThread, {
           embeds: [
             new EmbedBuilder()
               .setColor(Colors.Red)
@@ -962,7 +990,7 @@ export function createLabManagerHandler(
         await services.sessions.persist();
       }
 
-      await message.reply({
+      await replyInLabScope(registry, message, inLabTaskThread, {
         embeds: [
           new EmbedBuilder()
             .setColor(ok ? Colors.Green : Colors.Red)
@@ -980,8 +1008,10 @@ export function createLabManagerHandler(
     // Keep kickoff intentional: broad "let's make an app" prompts should collect scope first.
     if (isGenericBuildIntent(userPrompt) && !hasExplicitStartIntent(userPrompt)) {
       await safeReply(
+        registry,
         message,
         "Absolutely — I can do that. Do you want me to start building now, or should we lock details first (tech stack, features, auth, deployment)?",
+        inLabTaskThread,
       );
       services.sessions.upsertByOwner(
         message.guildId,
@@ -993,7 +1023,7 @@ export function createLabManagerHandler(
           labChannelId: message.channelId,
           ownerUserId: message.author.id,
           phase: current?.phase ?? "planning",
-          // Replace, do not append — old draftSpec would stay first in TASK/thread title (see debug aa1cf6).
+          // Replace, do not append — old draftSpec would stay first in TASK/thread title.
           draftSpec: stripLabAddressingNoise(userPrompt),
           activeThreadId: current?.activeThreadId,
           updatedAt: new Date().toISOString(),
@@ -1004,31 +1034,11 @@ export function createLabManagerHandler(
         }),
       );
       await services.sessions.persist();
-      // #region agent log
-      fetch("http://127.0.0.1:7462/ingest/33e61020-da19-4d46-87cb-22153dc65e67", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "aa1cf6" },
-        body: JSON.stringify({
-          sessionId: "aa1cf6",
-          hypothesisId: "A",
-          location: "labManager.ts:genericBuildIntent",
-          message: "saved draft after generic website/app ask",
-          data: {
-            mergedDraftLen: services.sessions.getByOwner(message.guildId, message.channelId, message.author.id)
-              ?.draftSpec?.length,
-            mergedDraftHead: services.sessions
-              .getByOwner(message.guildId, message.channelId, message.author.id)
-              ?.draftSpec?.slice(0, 200),
-          },
-          timestamp: Date.now(),
-        }),
-      }).catch(() => {});
-      // #endregion
       return;
     }
 
     if (!services.openRouter.isConfigured()) {
-      await message.reply({
+      await replyInLabScope(registry, message, inLabTaskThread, {
         embeds: [
           new EmbedBuilder()
             .setColor(Colors.Red)
@@ -1040,7 +1050,11 @@ export function createLabManagerHandler(
     }
 
     try {
-      await message.channel.sendTyping();
+      if (inLabTaskThread) {
+        await sendTypingInTaskThread(registry, message.channel.id, TASK_THREAD_REPLY_BOT_ID);
+      } else {
+        await message.channel.sendTyping();
+      }
       console.log("[manager] planning request", {
         messageId: message.id,
         userId: message.author.id,
@@ -1099,7 +1113,7 @@ export function createLabManagerHandler(
         );
         await services.sessions.persist();
 
-        await safeReply(message, fallbackAck);
+        await safeReply(registry, message, fallbackAck, inLabTaskThread);
         return;
       }
 
@@ -1111,26 +1125,6 @@ export function createLabManagerHandler(
           buildKickoffTaskDescription(existing?.draftSpec ?? "", userPrompt),
           1500,
         );
-        // #region agent log
-        fetch("http://127.0.0.1:7462/ingest/33e61020-da19-4d46-87cb-22153dc65e67", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "aa1cf6" },
-          body: JSON.stringify({
-            sessionId: "aa1cf6",
-            hypothesisId: "B-D",
-            location: "labManager.ts:start_task",
-            message: "kickoff task text",
-            data: {
-              confirmOnly: isKickoffConfirmationOnly(userPrompt),
-              existingDraftLen: (existing?.draftSpec ?? "").length,
-              existingDraftHead: (existing?.draftSpec ?? "").slice(0, 220),
-              userPrompt,
-              taskDescriptionHead: taskDescription.slice(0, 280),
-            },
-            timestamp: Date.now(),
-          }),
-        }).catch(() => {});
-        // #endregion
         const parentChannel =
           message.channel.type === ChannelType.GuildText
             ? message.channel
@@ -1138,7 +1132,7 @@ export function createLabManagerHandler(
               ? message.channel.parent
               : undefined;
         if (!parentChannel) {
-          await message.reply({
+          await replyInLabScope(registry, message, inLabTaskThread, {
             embeds: [
               new EmbedBuilder()
                 .setColor(Colors.Red)
@@ -1180,27 +1174,29 @@ export function createLabManagerHandler(
         await services.sessions.persist();
 
         if (parsed.userFacingAck) {
-          await message.channel.send({
-            embeds: [
-              new EmbedBuilder()
-                .setColor(Colors.Gold)
-                .setDescription(clip(parsed.userFacingAck, 4000)),
-            ],
-          });
+          const ackEmb = new EmbedBuilder()
+            .setColor(Colors.Gold)
+            .setDescription(clip(parsed.userFacingAck, 4000));
+          if (inLabTaskThread) {
+            await sendAsBot(registry, message.channel.id, TASK_THREAD_REPLY_BOT_ID, { embeds: [ackEmb] });
+          } else {
+            await message.channel.send({ embeds: [ackEmb] });
+          }
         }
 
         const devBot = registry.getBot("dev");
         const devMention = devBot?.client.user ? `<@${devBot.client.user.id}>` : "Dev-Bot";
-        await message.channel.send({
-          embeds: [
-            new EmbedBuilder()
-              .setColor(Colors.Blurple)
-              .setTitle("Handoff to Dev")
-              .setDescription(
-                `${devMention} start building this now:\n${clip(taskDescription, 700)}\n\n**Thread:** ${result.taskThreadMention}`,
-              ),
-          ],
-        });
+        const handoffEmb = new EmbedBuilder()
+          .setColor(Colors.Blurple)
+          .setTitle("Handoff to Dev")
+          .setDescription(
+            `${devMention} start building this now:\n${clip(taskDescription, 700)}\n\n**Thread:** ${result.taskThreadMention}`,
+          );
+        if (inLabTaskThread) {
+          await sendAsBot(registry, message.channel.id, TASK_THREAD_REPLY_BOT_ID, { embeds: [handoffEmb] });
+        } else {
+          await message.channel.send({ embeds: [handoffEmb] });
+        }
         await sleep(DEV_HANDOFF_ACK_DELAY_MS);
         await sendDevKickoffAck(registry, message.channelId, result.taskThreadMention);
         await sleep(DEV_THREAD_UPDATE_DELAY_MS);
@@ -1229,11 +1225,16 @@ export function createLabManagerHandler(
       );
       await services.sessions.persist();
 
-      await safeReply(message, parsed.userFacingAck || "Got it. I updated the plan. Tell me when to start building.");
+      await safeReply(
+        registry,
+        message,
+        parsed.userFacingAck || "Got it. I updated the plan. Tell me when to start building.",
+        inLabTaskThread,
+      );
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       console.error("[manager] planning failed", { messageId: message.id, detail });
-      await message.reply({
+      await replyInLabScope(registry, message, inLabTaskThread, {
         embeds: [
           new EmbedBuilder().setColor(Colors.Red).setTitle("Manager planning failed").setDescription(clip(detail, 3500)),
         ],

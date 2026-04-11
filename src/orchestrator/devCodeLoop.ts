@@ -27,8 +27,14 @@ export type DevCodegenResult = {
 export type DevCodegenOptions = {
   /** Merged into the task prompt as an “addition / change” block. */
   taskAugment?: string;
-  /** Cap codegen passes (default: use DEV_CODE_PASSES). */
+  /** Cap codegen passes (default: use DEV_CODE_PASSES / high-compute bumps). */
   maxPasses?: number;
+  /** User asked for “high compute” — larger token budget, optional extra passes, slightly lower temperature. */
+  highCompute?: boolean;
+  /** Override max output tokens for each codegen LLM call. */
+  maxTokens?: number;
+  /** Override sampling temperature (default 0.15, or ~0.08 when highCompute). */
+  temperature?: number;
 };
 
 function clip(text: string, max: number): string {
@@ -59,19 +65,34 @@ function assertSafeRelativePath(rel: string): string {
   return n;
 }
 
-function readCodegenEnv(): {
+function readCodegenEnv(highCompute?: boolean): {
   passes: number;
   maxTokens: number;
   execTimeoutMs: number;
 } {
-  const passes = Math.min(
+  const basePasses = Math.min(
     5,
     Math.max(1, Number.parseInt(process.env.DEV_CODE_PASSES ?? "2", 10) || 2),
   );
-  const maxTokens = Math.min(
+  let maxTokens = Math.min(
     16_000,
     Math.max(1024, Number.parseInt(process.env.DEV_CODE_MAX_TOKENS ?? "4096", 10) || 4096),
   );
+  let passes = basePasses;
+  if (highCompute) {
+    const hcTok = Number.parseInt(process.env.DEV_CODE_MAX_TOKENS_HIGH_COMPUTE ?? "", 10);
+    if (Number.isFinite(hcTok) && hcTok >= 1024) {
+      maxTokens = Math.min(16_000, hcTok);
+    } else {
+      maxTokens = Math.min(16_000, Math.max(maxTokens, 8192));
+    }
+    const hcPass = Number.parseInt(process.env.DEV_CODE_PASSES_HIGH_COMPUTE ?? "", 10);
+    if (Number.isFinite(hcPass) && hcPass >= 1) {
+      passes = Math.min(5, hcPass);
+    } else {
+      passes = Math.min(5, Math.max(basePasses, 3));
+    }
+  }
   const execTimeoutMs = Math.min(
     600_000,
     Math.max(5000, Number.parseInt(process.env.DEV_EXEC_TIMEOUT_MS ?? "180000", 10) || 180_000),
@@ -79,7 +100,7 @@ function readCodegenEnv(): {
   return { passes, maxTokens, execTimeoutMs };
 }
 
-function buildSystemPrompt(isAugment: boolean): string {
+function buildSystemPrompt(isAugment: boolean, highCompute?: boolean): string {
   const base = [
     "You are the Lead SWE (Dev bot). You must output ONLY valid JSON (no markdown fences, no prose outside JSON).",
     "Schema:",
@@ -93,6 +114,11 @@ function buildSystemPrompt(isAugment: boolean): string {
   if (isAugment) {
     base.push(
       "This run is a FOLLOW-UP: change only what’s needed for the new request; keep the rest of the project working.",
+    );
+  }
+  if (highCompute) {
+    base.push(
+      "The user asked for high compute: prioritize correctness, structure, and thoroughness over speed.",
     );
   }
   return base.join(" ");
@@ -125,13 +151,14 @@ async function callDevModel(
   model: string,
   messages: ChatMessage[],
   maxTokens: number,
+  temperature = 0.15,
 ): Promise<string> {
   if (!ctx.openRouter.isConfigured()) {
     return "";
   }
   const res = await ctx.openRouter.chatCompletion({
     model,
-    temperature: 0.15,
+    temperature,
     maxTokens,
     messages,
   });
@@ -180,12 +207,23 @@ export async function runDevCodegen(
   isRunnable: () => Promise<"ok" | "cancelled" | "timeout">,
   options?: DevCodegenOptions,
 ): Promise<{ result: DevCodegenResult; aborted: "cancelled" | "timeout" | false }> {
-  const env = readCodegenEnv();
+  const env = readCodegenEnv(options?.highCompute);
   const passes =
     options?.maxPasses !== undefined
       ? Math.min(5, Math.max(1, options.maxPasses))
       : env.passes;
-  const { maxTokens, execTimeoutMs } = env;
+  let { maxTokens } = env;
+  if (options?.maxTokens !== undefined) {
+    maxTokens = Math.min(16_000, Math.max(1024, options.maxTokens));
+  }
+  const { execTimeoutMs } = env;
+  const defaultTemp = options?.highCompute
+    ? Math.min(
+        0.35,
+        Math.max(0.05, Number.parseFloat(process.env.DEV_CODE_TEMPERATURE_HIGH_COMPUTE ?? "0.08") || 0.08),
+      )
+    : 0.15;
+  const temperature = options?.temperature ?? defaultTemp;
   const taskLine =
     options?.taskAugment !== undefined && options.taskAugment.trim() !== ""
       ? `${ctx.taskDescription}\n\n---\n**@mention addition / change:**\n${options.taskAugment.trim()}`
@@ -232,7 +270,10 @@ export async function runDevCodegen(
     }
 
     const messages: ChatMessage[] = [
-      { role: "system", content: buildSystemPrompt(Boolean(options?.taskAugment?.trim())) },
+      {
+        role: "system",
+        content: buildSystemPrompt(Boolean(options?.taskAugment?.trim()), options?.highCompute),
+      },
       {
         role: "user",
         content: buildUserMessage({
@@ -246,7 +287,7 @@ export async function runDevCodegen(
       },
     ];
 
-    const raw = await callDevModel(ctx, devModel, messages, maxTokens);
+    const raw = await callDevModel(ctx, devModel, messages, maxTokens, temperature);
     if (!raw.trim()) {
       await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
         embeds: [
@@ -276,6 +317,7 @@ export async function runDevCodegen(
           },
         ],
         Math.min(maxTokens, 8192),
+        temperature,
       );
       try {
         const json = extractJsonObject(repair);

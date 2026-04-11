@@ -1,8 +1,11 @@
 import { ChannelType, Colors, EmbedBuilder, PermissionsBitField, type Message } from "discord.js";
 import type { AppConfig } from "../../config/appConfig.js";
 import type { BotRegistry } from "../botRegistry.js";
+import { sendAsBot } from "../taskThreadMessaging.js";
 import type { DiscordHandlerServices } from "./messageCreate.js";
 import type { AgentRunContext } from "../../agents/types.js";
+
+const LAB_TASK_THREAD_REPLY_BOT_ID = "dev";
 
 function buildContext(message: Message, registry: BotRegistry, services: DiscordHandlerServices): AgentRunContext | undefined {
   if (!message.channel.isThread() || !message.inGuild()) {
@@ -30,15 +33,42 @@ function canControl(message: Message): boolean {
   return isOwner || canManage;
 }
 
-async function sendControlReply(message: Message, title: string, color: number, description: string): Promise<void> {
-  await message.reply({
-    embeds: [new EmbedBuilder().setColor(color).setTitle(title).setDescription(description)],
-  });
+function isLabTaskThread(message: Message, taskChannelId: string): boolean {
+  return message.channel.isThread() && message.channel.parentId === taskChannelId;
+}
+
+async function sendControlReply(
+  registry: BotRegistry,
+  config: AppConfig,
+  message: Message,
+  title: string,
+  color: number,
+  description: string,
+): Promise<void> {
+  const embed = new EmbedBuilder().setColor(color).setTitle(title).setDescription(description);
+  if (isLabTaskThread(message, config.env.TASK_CHANNEL_ID)) {
+    try {
+      await sendAsBot(registry, message.channel.id, LAB_TASK_THREAD_REPLY_BOT_ID, {
+        embeds: [embed],
+        reply: { messageReference: message },
+      });
+    } catch {
+      try {
+        await sendAsBot(registry, message.channel.id, LAB_TASK_THREAD_REPLY_BOT_ID, {
+          embeds: [embed],
+        });
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+  await message.reply({ embeds: [embed] });
 }
 
 export function createTaskControlHandler(
   registry: BotRegistry,
-  _config: AppConfig,
+  config: AppConfig,
   services: DiscordHandlerServices,
 ): (message: Message) => Promise<void> {
   return async (message: Message) => {
@@ -52,12 +82,21 @@ export function createTaskControlHandler(
     }
 
     if (!message.channel.isThread()) {
-      await sendControlReply(message, "Thread-only command", Colors.Red, "Run this command inside a task thread.");
+      await sendControlReply(
+        registry,
+        config,
+        message,
+        "Thread-only command",
+        Colors.Red,
+        "Run this command inside a task thread.",
+      );
       return;
     }
 
     if (!canControl(message)) {
       await sendControlReply(
+        registry,
+        config,
         message,
         "Permission required",
         Colors.Red,
@@ -74,6 +113,8 @@ export function createTaskControlHandler(
     if (text === "!pause-task") {
       const ok = await services.pipeline.pause(message.channel.id, message.author.id, ctx);
       await sendControlReply(
+        registry,
+        config,
         message,
         ok ? "Task paused" : "Pause failed",
         ok ? Colors.Orange : Colors.Red,
@@ -85,6 +126,8 @@ export function createTaskControlHandler(
     if (text === "!resume-task") {
       const ok = await services.pipeline.resume(message.channel.id, message.author.id, ctx);
       await sendControlReply(
+        registry,
+        config,
         message,
         ok ? "Task resumed" : "Resume failed",
         ok ? Colors.Green : Colors.Red,
@@ -95,9 +138,11 @@ export function createTaskControlHandler(
 
     const ok = await services.pipeline.cancel(message.channel.id, message.author.id, "Manual cancel", ctx);
     await sendControlReply(
+      registry,
+      config,
       message,
       ok ? "Task cancelled" : "Cancel failed",
-      ok ? Colors.Red : Colors.Red,
+      ok ? Colors.Red : Colors.Orange,
       ok ? "Pipeline cancelled." : "Could not cancel this task.",
     );
   };

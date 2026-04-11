@@ -45,7 +45,7 @@ async function summarizeThread(
       {
         role: "system",
         content:
-          "You are an engineering manager. Summarize progress in 2-3 concise bullets. Include current state and next step.",
+          "Summarize progress in 2-3 concise bullets. Include current state and next step.",
       },
       {
         role: "user",
@@ -145,14 +145,14 @@ export class ManagerStatusScheduler {
 
         const embed = new EmbedBuilder()
           .setColor(Colors.Gold)
-          .setTitle("Manager status update")
+          .setTitle("Thread status update")
           .setDescription(summary)
           .addFields({ name: "Thread", value: `${thread}` })
           .setFooter({ text: `threadId=${thread.id}` })
           .setTimestamp(new Date());
 
         const payload = { embeds: [embed] };
-        await sendAsBot(this.registry, thread.id, managerBotId, payload);
+        await sendAsBot(this.registry, thread.id, "dev", payload);
         if (target.id !== thread.id) {
           await sendAsBot(this.registry, target.id, managerBotId, payload);
         }

@@ -1,6 +1,7 @@
 import { Colors, EmbedBuilder } from "discord.js";
 import type { AgentRunContext } from "../agents/types.js";
-import { resolveModelForBot } from "../config/botsManifest.js";
+import { resolveDevModelForPipeline, resolveModelForBot } from "../config/botsManifest.js";
+import { detectHighComputeIntent } from "../config/highCompute.js";
 import {
   manifestAuthorName,
   sendInTaskThread,
@@ -36,7 +37,8 @@ function clip(text: string, max = 1600): string {
 }
 
 export async function waitUntilRunnable(ctx: AgentRunContext, startedAt: number): Promise<"ok" | "cancelled" | "timeout"> {
-  const maxWallMs = ctx.registry.getManifest() ? (process.env.TASK_MAX_WALL_MS ? Number(process.env.TASK_MAX_WALL_MS) : 300_000) : 300_000;
+  const parsedWall = Number(process.env.TASK_MAX_WALL_MS);
+  const maxWallMs = Number.isFinite(parsedWall) && parsedWall > 0 ? parsedWall : 300_000;
   const run = ctx.taskRuns.get(ctx.taskThread.id);
   if (!run) {
     return "cancelled";
@@ -112,9 +114,19 @@ export class TaskPipeline {
     const qa = ctx.registry.getBot("qa")?.definition;
     const manager = ctx.registry.getBot(managerBotId)?.definition;
 
-    const devModel = dev ? resolveModelForBot(dev, process.env) : "openai/gpt-4o-mini";
+    const highCompute = detectHighComputeIntent(ctx.taskDescription);
+    const devModel = resolveDevModelForPipeline(dev, process.env, highCompute);
     const qaModel = qa ? resolveModelForBot(qa, process.env) : "openai/gpt-4o-mini";
     const managerModel = manager ? resolveModelForBot(manager, process.env) : "openai/gpt-4o-mini";
+    const devPlanMaxTokens = highCompute
+      ? Math.min(
+          4000,
+          Math.max(
+            400,
+            Number.parseInt(process.env.DEV_PLAN_MAX_TOKENS_HIGH_COMPUTE ?? "900", 10) || 900,
+          ),
+        )
+      : 300;
 
     try {
       await sendTypingInTaskThread(ctx.registry, ctx.taskThread.id, "dev");
@@ -133,8 +145,11 @@ export class TaskPipeline {
       const devPlan = await maybeGenerate(
         ctx,
         devModel,
-        "You are Dev bot. Reply with a concise implementation plan in 3-6 bullets and include first coding milestone.",
-        300,
+        highCompute
+          ? "You are Dev bot. The user asked for high compute: give a thorough implementation plan (5-8 bullets), risks, and the first coding milestone."
+          : "You are Dev bot. Reply with a concise implementation plan in 3-6 bullets and include first coding milestone.",
+        devPlanMaxTokens,
+        highCompute ? 2500 : 1400,
       );
       await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
         embeds: [
@@ -143,7 +158,9 @@ export class TaskPipeline {
             .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
             .setTitle("[Step 1/4] Dev plan")
             .setDescription(devPlan)
-            .setFooter({ text: `model=${devModel}` }),
+            .setFooter({
+              text: `model=${devModel}${highCompute ? " · high compute" : ""}`,
+            }),
         ],
       });
 
@@ -187,6 +204,7 @@ export class TaskPipeline {
         devModel,
         qaReview,
         () => waitUntilRunnable(ctx, startedAt),
+        { highCompute },
       );
       if (codegen.aborted !== false) {
         await this.postTermination(ctx, codegen.aborted);
@@ -212,7 +230,9 @@ export class TaskPipeline {
                 ? [{ name: "Command log (trimmed)", value: logExcerpt }]
                 : []),
             )
-            .setFooter({ text: `model=${devModel}` }),
+            .setFooter({
+              text: `model=${devModel}${highCompute ? " · high compute" : ""}`,
+            }),
         ],
       });
 
@@ -369,15 +389,15 @@ export class TaskPipeline {
       const wrap = await maybeGenerate(
         ctx,
         managerModel,
-        "You are Manager bot. Provide a short handoff summary with current state and next actions.",
+        "You are Lead SWE. Provide a short handoff summary with current state and next actions.",
         220,
       );
-      await sendInTaskThread(ctx.registry, ctx.taskThread.id, managerBotId, {
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
         embeds: [
           new EmbedBuilder()
             .setColor(Colors.Gold)
-            .setAuthor({ name: manifestAuthorName(ctx.registry, managerBotId) })
-            .setTitle("[Step 4/4] Manager handoff")
+            .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
+            .setTitle("[Step 4/4] Handoff summary")
             .setDescription(wrap)
             .setFooter({ text: `model=${managerModel}` }),
         ],
@@ -385,14 +405,14 @@ export class TaskPipeline {
 
       ctx.taskRuns.setPhase(ctx.taskThread.id, "done");
       await ctx.taskRuns.persist();
-      await sendInTaskThread(ctx.registry, ctx.taskThread.id, managerBotId, {
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
         embeds: [
           new EmbedBuilder()
             .setColor(Colors.Green)
-            .setAuthor({ name: manifestAuthorName(ctx.registry, managerBotId) })
+            .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
             .setTitle("Task run complete")
             .setDescription(
-              "Automatic **manager status** updates in this thread are paused until you ask for more work. **@Lead SWE** here for a follow-up, or use `!task` in the lab channel for a new project.",
+              "Status updates in this thread are paused until you ask for more work. **@Lead SWE** here for a follow-up, or use `!task` in the lab channel for a new project.",
             ),
         ],
       });
@@ -401,11 +421,11 @@ export class TaskPipeline {
       ctx.taskRuns.markError(ctx.taskThread.id, detail);
       ctx.taskRuns.setPhaseQuiet(ctx.taskThread.id, "done");
       await ctx.taskRuns.persist();
-      await sendInTaskThread(ctx.registry, ctx.taskThread.id, managerBotId, {
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
         embeds: [
           new EmbedBuilder()
             .setColor(Colors.Red)
-            .setAuthor({ name: manifestAuthorName(ctx.registry, managerBotId) })
+            .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
             .setTitle("Task pipeline error")
             .setDescription(clip(detail, 3500)),
         ],
@@ -446,14 +466,22 @@ export class TaskPipeline {
    * When the user @mentions Lead SWE in a task thread with a follow-up (feature / fix).
    */
   async applyFeatureRequest(ctx: AgentRunContext, featureText: string): Promise<void> {
-    const managerBotId = process.env.LAB_MANAGER_BOT_ID ?? "manager";
-    const run = ctx.taskRuns.get(ctx.taskThread.id);
+    let run = ctx.taskRuns.get(ctx.taskThread.id);
+    const threadRec = ctx.threadState.getThread(ctx.taskThread.id);
+    if (!run && threadRec) {
+      ctx.taskRuns.start(ctx.taskThread.id, threadRec.ownerId, threadRec.taskPreview);
+      const workspace = await ctx.toolRunner.initTaskWorkspace(ctx.taskThread.id);
+      ctx.taskRuns.setWorkspace(ctx.taskThread.id, workspace);
+      await ctx.taskRuns.persist();
+      run = ctx.taskRuns.get(ctx.taskThread.id);
+    }
+
     if (!run || run.cancelled) {
-      await sendInTaskThread(ctx.registry, ctx.taskThread.id, managerBotId, {
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
         embeds: [
           new EmbedBuilder()
             .setColor(Colors.Red)
-            .setAuthor({ name: manifestAuthorName(ctx.registry, managerBotId) })
+            .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
             .setTitle("Can't add a change")
             .setDescription("This task run isn't active or was cancelled."),
         ],
@@ -487,11 +515,18 @@ export class TaskPipeline {
     }
 
     const dev = ctx.registry.getBot("dev")?.definition;
-    const devModel = dev ? resolveModelForBot(dev, process.env) : "openai/gpt-4o-mini";
-    const featPasses = Math.min(
+    const highCompute = detectHighComputeIntent(featureText);
+    const devModel = resolveDevModelForPipeline(dev, process.env, highCompute);
+    let featPasses = Math.min(
       3,
       Math.max(1, Number.parseInt(process.env.DEV_FEATURE_CODE_PASSES ?? "1", 10) || 1),
     );
+    if (highCompute) {
+      const hc = Number.parseInt(process.env.DEV_FEATURE_CODE_PASSES_HIGH_COMPUTE ?? "", 10);
+      featPasses = Number.isFinite(hc) && hc >= 1
+        ? Math.min(3, hc)
+        : Math.min(3, Math.max(featPasses, 2));
+    }
 
     const featureStart = Date.now();
     const codegen = await runDevCodegen(
@@ -500,7 +535,7 @@ export class TaskPipeline {
       devModel,
       "Follow-up via @mention — minimal change; keep the rest working.",
       () => waitUntilRunnable(ctx, featureStart),
-      { taskAugment: featureText, maxPasses: featPasses },
+      { taskAugment: featureText, maxPasses: featPasses, highCompute },
     );
 
     if (codegen.aborted !== false) {
@@ -544,14 +579,14 @@ export class TaskPipeline {
     if (reopenStatusForFollowUp) {
       ctx.taskRuns.setPhaseQuiet(ctx.taskThread.id, "done");
       await ctx.taskRuns.persist();
-      await sendInTaskThread(ctx.registry, ctx.taskThread.id, managerBotId, {
+      await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
         embeds: [
           new EmbedBuilder()
             .setColor(Colors.Green)
-            .setAuthor({ name: manifestAuthorName(ctx.registry, managerBotId) })
+            .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
             .setTitle("Follow-up complete")
             .setDescription(
-              "Manager status updates are paused again until the next **@Lead SWE** request.",
+              "Status updates are paused again until the next **@Lead SWE** request.",
             ),
         ],
       });
@@ -561,12 +596,11 @@ export class TaskPipeline {
   private async postTermination(ctx: AgentRunContext, reason: "cancelled" | "timeout"): Promise<void> {
     ctx.taskRuns.setPhaseQuiet(ctx.taskThread.id, "done");
     await ctx.taskRuns.persist();
-    const managerBotId = process.env.LAB_MANAGER_BOT_ID ?? "manager";
-    await sendInTaskThread(ctx.registry, ctx.taskThread.id, managerBotId, {
+    await sendInTaskThread(ctx.registry, ctx.taskThread.id, "dev", {
       embeds: [
         new EmbedBuilder()
           .setColor(reason === "cancelled" ? Colors.Red : Colors.DarkOrange)
-          .setAuthor({ name: manifestAuthorName(ctx.registry, managerBotId) })
+          .setAuthor({ name: manifestAuthorName(ctx.registry, "dev") })
           .setTitle(reason === "cancelled" ? "Task cancelled" : "Task timed out")
           .setDescription(
             reason === "cancelled"
