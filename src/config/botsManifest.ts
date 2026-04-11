@@ -1,0 +1,94 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { z } from "zod";
+
+const snowflake = z
+  .string()
+  .regex(/^\d{17,20}$/, "Expected a Discord snowflake (numeric id)");
+
+export const botDefinitionSchema = z.object({
+  id: z
+    .string()
+    .min(1)
+    .regex(/^[a-z0-9_-]+$/i, "Bot id should be alphanumeric, dash, or underscore"),
+  displayName: z.string().min(1),
+  tokenEnvKey: z.string().min(1),
+  clientIdEnvKey: z.string().min(1).optional(),
+  roles: z.array(z.string().min(1)).default([]),
+  defaultOpenRouterModel: z.string().min(1),
+  modelEnvKey: z.string().min(1).optional(),
+  handlesCommands: z.boolean().default(false),
+  postThreadStub: z.boolean().default(true),
+});
+
+export const botsManifestSchema = z.object({
+  bots: z.array(botDefinitionSchema).min(1),
+});
+
+export type BotDefinition = z.infer<typeof botDefinitionSchema>;
+export type BotsManifest = z.infer<typeof botsManifestSchema>;
+
+export function loadBotsManifest(manifestPath: string): BotsManifest {
+  const absolute = resolve(manifestPath);
+  const raw = readFileSync(absolute, "utf8");
+  const json: unknown = JSON.parse(raw);
+  const manifest = botsManifestSchema.parse(json);
+
+  const commandBots = manifest.bots.filter((b) => b.handlesCommands);
+  if (commandBots.length !== 1) {
+    throw new Error(
+      `Manifest must have exactly one bot with "handlesCommands": true; found ${commandBots.length}.`,
+    );
+  }
+
+  const ids = new Set<string>();
+  for (const bot of manifest.bots) {
+    if (ids.has(bot.id)) {
+      throw new Error(`Duplicate bot id in manifest: "${bot.id}"`);
+    }
+    ids.add(bot.id);
+  }
+
+  return manifest;
+}
+
+export function resolveBotToken(bot: BotDefinition, env: NodeJS.ProcessEnv): string {
+  const token = env[bot.tokenEnvKey];
+  if (!token?.trim()) {
+    throw new Error(
+      `Missing Discord token: set "${bot.tokenEnvKey}" in your environment for bot "${bot.id}".`,
+    );
+  }
+  return token.trim();
+}
+
+export function resolveModelForBot(bot: BotDefinition, env: NodeJS.ProcessEnv): string {
+  if (bot.modelEnvKey) {
+    const override = env[bot.modelEnvKey]?.trim();
+    if (override) {
+      return override;
+    }
+  }
+  return bot.defaultOpenRouterModel;
+}
+
+export const appEnvSchema = z.object({
+  TASK_CHANNEL_ID: snowflake,
+  UPDATES_CHANNEL_ID: snowflake.optional(),
+  BOTS_MANIFEST_PATH: z.string().min(1).optional(),
+  OPENROUTER_API_KEY: z
+    .string()
+    .optional()
+    .transform((v) => (v?.trim() ? v.trim() : undefined)),
+});
+
+export type AppEnv = z.infer<typeof appEnvSchema>;
+
+export function parseAppEnv(env: NodeJS.ProcessEnv): AppEnv {
+  return appEnvSchema.parse({
+    TASK_CHANNEL_ID: env.TASK_CHANNEL_ID,
+    UPDATES_CHANNEL_ID: env.UPDATES_CHANNEL_ID,
+    BOTS_MANIFEST_PATH: env.BOTS_MANIFEST_PATH,
+    OPENROUTER_API_KEY: env.OPENROUTER_API_KEY,
+  });
+}

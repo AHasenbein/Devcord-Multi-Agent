@@ -1,0 +1,1 @@
+Always use TypeScript strict mode. For Discord.js, prefer the latest Guide patterns. When suggesting changes, focus on modularity so I can easily swap out AI models for each agent

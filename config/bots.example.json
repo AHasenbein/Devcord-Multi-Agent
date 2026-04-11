@@ -1,0 +1,37 @@
+{
+  "bots": [
+    {
+      "id": "dev",
+      "displayName": "Dev-Bot",
+      "tokenEnvKey": "DISCORD_TOKEN_DEV",
+      "clientIdEnvKey": "DISCORD_CLIENT_ID_DEV",
+      "roles": ["developer"],
+      "defaultOpenRouterModel": "anthropic/claude-3.5-sonnet",
+      "modelEnvKey": "OPENROUTER_MODEL_DEV",
+      "handlesCommands": true,
+      "postThreadStub": true
+    },
+    {
+      "id": "qa",
+      "displayName": "Test-Bot",
+      "tokenEnvKey": "DISCORD_TOKEN_QA",
+      "clientIdEnvKey": "DISCORD_CLIENT_ID_QA",
+      "roles": ["qa", "researcher"],
+      "defaultOpenRouterModel": "anthropic/claude-3.5-haiku",
+      "modelEnvKey": "OPENROUTER_MODEL_QA",
+      "handlesCommands": false,
+      "postThreadStub": true
+    },
+    {
+      "id": "manager",
+      "displayName": "Manager-Bot",
+      "tokenEnvKey": "DISCORD_TOKEN_MANAGER",
+      "clientIdEnvKey": "DISCORD_CLIENT_ID_MANAGER",
+      "roles": ["manager", "summarizer"],
+      "defaultOpenRouterModel": "meta-llama/llama-3.1-8b-instruct",
+      "modelEnvKey": "OPENROUTER_MODEL_MANAGER",
+      "handlesCommands": false,
+      "postThreadStub": true
+    }
+  ]
+}
