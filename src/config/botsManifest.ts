@@ -75,6 +75,10 @@ export function resolveModelForBot(bot: BotDefinition, env: NodeJS.ProcessEnv): 
 export const appEnvSchema = z.object({
   TASK_CHANNEL_ID: snowflake,
   UPDATES_CHANNEL_ID: snowflake.optional(),
+  /** When set, `QUESTION_ANSWER_BOT_ID` (default `qa`) replies to every user message here. */
+  QUESTION_ANSWER_CHANNEL_ID: snowflake.optional(),
+  /** Manifest bot `id` that handles Q&A (defaults to `qa`). */
+  QUESTION_ANSWER_BOT_ID: z.string().min(1).optional(),
   BOTS_MANIFEST_PATH: z.string().min(1).optional(),
   OPENROUTER_API_KEY: z
     .string()
@@ -88,6 +92,8 @@ export function parseAppEnv(env: NodeJS.ProcessEnv): AppEnv {
   return appEnvSchema.parse({
     TASK_CHANNEL_ID: env.TASK_CHANNEL_ID,
     UPDATES_CHANNEL_ID: env.UPDATES_CHANNEL_ID,
+    QUESTION_ANSWER_CHANNEL_ID: env.QUESTION_ANSWER_CHANNEL_ID,
+    QUESTION_ANSWER_BOT_ID: env.QUESTION_ANSWER_BOT_ID,
     BOTS_MANIFEST_PATH: env.BOTS_MANIFEST_PATH,
     OPENROUTER_API_KEY: env.OPENROUTER_API_KEY,
   });

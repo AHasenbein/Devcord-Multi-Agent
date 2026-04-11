@@ -12,6 +12,7 @@ export type ChatCompletionParams = {
   model: string;
   messages: ChatMessage[];
   temperature?: number;
+  maxTokens?: number;
 };
 
 export type ChatCompletionResult = {
@@ -45,6 +46,7 @@ export class OpenRouterClient {
         model: params.model,
         messages: params.messages,
         temperature: params.temperature ?? 0.2,
+        ...(params.maxTokens !== undefined ? { max_tokens: params.maxTokens } : {}),
       }),
     });
 
