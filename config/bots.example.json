@@ -6,7 +6,7 @@
       "tokenEnvKey": "DISCORD_TOKEN_DEV",
       "clientIdEnvKey": "DISCORD_CLIENT_ID_DEV",
       "roles": ["developer"],
-      "defaultOpenRouterModel": "openrouter/free",
+      "defaultOpenRouterModel": "anthropic/claude-3.5-haiku",
       "modelEnvKey": "OPENROUTER_MODEL_DEV",
       "handlesCommands": true,
       "postThreadStub": true
@@ -28,7 +28,7 @@
       "tokenEnvKey": "DISCORD_TOKEN_MANAGER",
       "clientIdEnvKey": "DISCORD_CLIENT_ID_MANAGER",
       "roles": ["manager", "summarizer"],
-      "defaultOpenRouterModel": "openrouter/free",
+      "defaultOpenRouterModel": "openai/gpt-4o-mini",
       "modelEnvKey": "OPENROUTER_MODEL_MANAGER",
       "handlesCommands": false,
       "postThreadStub": true

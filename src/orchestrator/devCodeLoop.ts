@@ -1,0 +1,332 @@
+import { join, normalize } from "node:path";
+import { z } from "zod";
+import type { AgentRunContext } from "../agents/types.js";
+import type { ChatMessage } from "../openrouter/client.js";
+
+const fileEntrySchema = z.object({
+  path: z.string().min(1).max(2048),
+  content: z.string().max(120_000),
+});
+
+const codegenPayloadSchema = z.object({
+  files: z.array(fileEntrySchema).max(32),
+  commands: z.array(z.string().max(4000)).max(10).optional(),
+  summary: z.string().max(3500).optional(),
+});
+
+export type DevCodegenResult = {
+  passesCompleted: number;
+  filesWritten: number;
+  commandsExecuted: number;
+  lastExecLog: string;
+};
+
+function clip(text: string, max: number): string {
+  const t = text.trim();
+  if (t.length <= max) {
+    return t;
+  }
+  return `${t.slice(0, max - 1)}…`;
+}
+
+function extractJsonObject(raw: string): string {
+  let t = raw.trim();
+  t = t.replace(/^```(?:json)?\s*/i, "");
+  t = t.replace(/\s*```\s*$/i, "");
+  const start = t.indexOf("{");
+  const end = t.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    return t.slice(start, end + 1);
+  }
+  return t;
+}
+
+function assertSafeRelativePath(rel: string): string {
+  const n = normalize(rel.replace(/\\/g, "/")).replace(/^(\.\/)+/, "");
+  if (!n || n.includes("..") || n.startsWith("/")) {
+    throw new Error(`Unsafe or empty path: ${rel}`);
+  }
+  return n;
+}
+
+function readCodegenEnv(): {
+  passes: number;
+  maxTokens: number;
+  execTimeoutMs: number;
+} {
+  const passes = Math.min(
+    5,
+    Math.max(1, Number.parseInt(process.env.DEV_CODE_PASSES ?? "2", 10) || 2),
+  );
+  const maxTokens = Math.min(
+    16_000,
+    Math.max(1024, Number.parseInt(process.env.DEV_CODE_MAX_TOKENS ?? "4096", 10) || 4096),
+  );
+  const execTimeoutMs = Math.min(
+    600_000,
+    Math.max(5000, Number.parseInt(process.env.DEV_EXEC_TIMEOUT_MS ?? "180000", 10) || 180_000),
+  );
+  return { passes, maxTokens, execTimeoutMs };
+}
+
+function buildSystemPrompt(): string {
+  return [
+    "You are the Lead SWE (Dev bot). You must output ONLY valid JSON (no markdown fences, no prose outside JSON).",
+    "Schema:",
+    '{"files":[{"path":"relative/path/from/workspace","content":"file contents"}],"commands":["optional shell commands"],"summary":"one short paragraph"}',
+    "Paths must be relative to the task workspace, use forward slashes, no .. segments.",
+    "Write complete, runnable code. Prefer small web demos: static HTML/CSS/JS, or a minimal package.json + Vite if appropriate.",
+    "commands: optional. Only npm, npx, node, pnpm, yarn, or git (as allowlisted on the host). Keep commands non-interactive.",
+    "If the task is trivial, a single index.html may be enough.",
+    "For Vite/React: include package.json + vite.config + src; after npm run build the app serves from dist/ automatically.",
+  ].join(" ");
+}
+
+function buildUserMessage(input: {
+  task: string;
+  qaReview: string;
+  passIndex: number;
+  passTotal: number;
+  priorFiles: string[];
+  priorLog: string;
+}): string {
+  const parts = [
+    `Task (pass ${input.passIndex + 1}/${input.passTotal}): ${input.task}`,
+    `QA notes: ${input.qaReview || "(none)"}`,
+  ];
+  if (input.priorFiles.length > 0) {
+    parts.push(`Files already written:\n${input.priorFiles.map((p) => `- ${p}`).join("\n")}`);
+  }
+  if (input.priorLog.trim()) {
+    parts.push(`Previous command output (fix errors if any):\n${clip(input.priorLog, 6000)}`);
+  }
+  parts.push("Return JSON only.");
+  return parts.join("\n\n");
+}
+
+async function callDevModel(
+  ctx: AgentRunContext,
+  model: string,
+  messages: ChatMessage[],
+  maxTokens: number,
+): Promise<string> {
+  if (!ctx.openRouter.isConfigured()) {
+    return "";
+  }
+  const res = await ctx.openRouter.chatCompletion({
+    model,
+    temperature: 0.15,
+    maxTokens,
+    messages,
+  });
+  return res.content ?? "";
+}
+
+function fallbackStaticSite(task: string, workspace: string): z.infer<typeof codegenPayloadSchema> {
+  const safe = task.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return {
+    files: [
+      {
+        path: "index.html",
+        content: `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Task</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+    h1 { color: #2563eb; }
+  </style>
+</head>
+<body>
+  <h1>Dev scaffold</h1>
+  <p>OpenRouter is not configured — this is a static placeholder.</p>
+  <p><strong>Task:</strong> ${safe}</p>
+  <p>Workspace: ${workspace}</p>
+</body>
+</html>
+`,
+      },
+    ],
+    summary: "Wrote a static index.html placeholder (no OPENROUTER_API_KEY).",
+  };
+}
+
+/**
+ * Writes files under the task workspace and optionally runs allowlisted commands.
+ */
+export async function runDevCodegen(
+  ctx: AgentRunContext,
+  workspace: string,
+  devModel: string,
+  qaReview: string,
+  isRunnable: () => Promise<"ok" | "cancelled" | "timeout">,
+): Promise<{ result: DevCodegenResult; aborted: "cancelled" | "timeout" | false }> {
+  const { passes, maxTokens, execTimeoutMs } = readCodegenEnv();
+  const written = new Set<string>();
+  let lastLog = "";
+  let filesWritten = 0;
+  let commandsExecuted = 0;
+  let passesCompleted = 0;
+
+  for (let p = 0; p < passes; p++) {
+    const gate = await isRunnable();
+    if (gate !== "ok") {
+      return {
+        result: {
+          passesCompleted,
+          filesWritten,
+          commandsExecuted,
+          lastExecLog: lastLog,
+        },
+        aborted: gate,
+      };
+    }
+
+    if (!ctx.openRouter.isConfigured()) {
+      const fb = fallbackStaticSite(ctx.taskDescription, workspace);
+      await applyPayload(ctx, workspace, fb, execTimeoutMs, written, (fileDelta, cmdDelta) => {
+        filesWritten += fileDelta;
+        commandsExecuted += cmdDelta;
+      });
+      passesCompleted += 1;
+      lastLog = "[fallback] static index.html (no API)";
+      ctx.taskRuns.addStepCount(ctx.taskThread.id, passesCompleted);
+      await ctx.taskRuns.persist();
+      return {
+        result: {
+          passesCompleted,
+          filesWritten,
+          commandsExecuted,
+          lastExecLog: lastLog,
+        },
+        aborted: false,
+      };
+    }
+
+    const messages: ChatMessage[] = [
+      { role: "system", content: buildSystemPrompt() },
+      {
+        role: "user",
+        content: buildUserMessage({
+          task: ctx.taskDescription,
+          qaReview,
+          passIndex: p,
+          passTotal: passes,
+          priorFiles: [...written],
+          priorLog: lastLog,
+        }),
+      },
+    ];
+
+    const raw = await callDevModel(ctx, devModel, messages, maxTokens);
+    if (!raw.trim()) {
+      await ctx.taskThread.send({
+        content: clip(`[Dev codegen] Empty model response on pass ${p + 1}.`, 1900),
+      });
+      break;
+    }
+
+    let parsed: z.infer<typeof codegenPayloadSchema> | undefined;
+    try {
+      const json = extractJsonObject(raw);
+      parsed = codegenPayloadSchema.parse(JSON.parse(json) as unknown);
+    } catch {
+      const repair = await callDevModel(
+        ctx,
+        devModel,
+        [
+          { role: "system", content: "Return ONLY valid JSON matching the prior schema. No markdown." },
+          {
+            role: "user",
+            content: `This was invalid or incomplete:\n${clip(raw, 8000)}\n\nFix and return JSON only.`,
+          },
+        ],
+        Math.min(maxTokens, 8192),
+      );
+      try {
+        const json = extractJsonObject(repair);
+        parsed = codegenPayloadSchema.parse(JSON.parse(json) as unknown);
+      } catch {
+        await ctx.taskThread.send({
+          content: clip(
+            `[Dev codegen] Could not parse model JSON on pass ${p + 1}. Raw (truncated):\n${clip(raw, 1200)}`,
+            1900,
+          ),
+        });
+        break;
+      }
+    }
+
+    if (!parsed) {
+      break;
+    }
+
+    const applyResult = await applyPayload(ctx, workspace, parsed, execTimeoutMs, written, (fileDelta, cmdDelta) => {
+      filesWritten += fileDelta;
+      commandsExecuted += cmdDelta;
+    });
+    lastLog = applyResult.cmdLog;
+    passesCompleted += 1;
+
+    if (parsed.summary) {
+      await ctx.taskThread.send({
+        content: clip(`[Dev — pass ${p + 1}/${passes}] ${parsed.summary}`, 1900),
+      });
+    }
+  }
+
+  ctx.taskRuns.addStepCount(ctx.taskThread.id, passesCompleted);
+  await ctx.taskRuns.persist();
+
+  return {
+    result: {
+      passesCompleted,
+      filesWritten,
+      commandsExecuted,
+      lastExecLog: lastLog,
+    },
+    aborted: false,
+  };
+}
+
+async function applyPayload(
+  ctx: AgentRunContext,
+  workspace: string,
+  payload: z.infer<typeof codegenPayloadSchema>,
+  execTimeoutMs: number,
+  written: Set<string>,
+  onCounts: (filesDelta: number, commandsDelta: number) => void,
+): Promise<{ cmdLog: string }> {
+  let fw = 0;
+  for (const f of payload.files) {
+    const rel = assertSafeRelativePath(f.path);
+    const abs = join(workspace, rel);
+    await ctx.toolRunner.writeText(abs, f.content);
+    written.add(rel);
+    fw += 1;
+  }
+  onCounts(fw, 0);
+
+  let cmdLog = "";
+  let ce = 0;
+  const cmds = payload.commands ?? [];
+  for (const cmd of cmds) {
+    const trimmed = cmd.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const res = await ctx.toolRunner.exec(trimmed, workspace, execTimeoutMs);
+    ce += 1;
+    const piece = [
+      `$ ${trimmed}`,
+      res.skipped ? "(exec noop — set TOOLRUNNER_EXEC_MODE=allowlist to run)" : `exit=${res.exitCode}`,
+      clip(res.stdout, 2500),
+      clip(res.stderr, 2500),
+    ].join("\n");
+    cmdLog = cmdLog ? `${cmdLog}\n\n${piece}` : piece;
+  }
+  onCounts(0, ce);
+  return { cmdLog };
+}

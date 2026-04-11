@@ -6,3 +6,4 @@ lab-sessions.json
 task-runs.json
 *.log
 .DS_Store
+work/

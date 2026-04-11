@@ -8,14 +8,14 @@ Multi-bot “engineering pod” scaffold for Discord: manifest-driven bots, `!ta
 2. Optionally set `UPDATES_CHANNEL_ID` for manager summary posts in your main channel.
 3. Optionally set `QUESTION_ANSWER_CHANNEL_ID` (and `QUESTION_ANSWER_BOT_ID`, default `qa`) so the QA bot answers every user message in that text channel via OpenRouter. Set `QA_TRACE=1` temporarily to print every human guild message the QA bot receives (noisy, useful for debugging).
 4. Manager lab orchestration defaults: `LAB_MANAGER_BOT_ID=manager`, trigger mode `mention_or_phrase`, phrase prefix `hey manager`, status every 60s (`MANAGER_STATUS_INTERVAL_MS`) to `UPDATES_CHANNEL_ID` (or lab if unset/target=lab).
-5. Phase 3 scaffold defaults: `CODE_WORK_ROOT=./work`, `TOOLRUNNER_EXEC_MODE=noop`, `TASK_MAX_WALL_MS=300000`, `TASK_MAX_STEPS=40`.
+5. Phase 3 scaffold defaults: if `CODE_WORK_ROOT` is unset, task files go under **`~/Desktop/DevcordTasks`** (override with `CODE_WORK_ROOT`). Also `TOOLRUNNER_EXEC_MODE=noop`, `TASK_MAX_WALL_MS=300000`, `TASK_MAX_STEPS=40`.
 6. Runtime control persistence files include `state.json`, `lab-sessions.json`, and `task-runs.json` (all local, gitignored by default).
 7. Optionally copy the manifest to a new file and point `BOTS_MANIFEST_PATH` at it when you add more bots.
 8. `npm install` then `npm run dev` (or `npm run build && npm start`).
 
 Discord: enable **Message Content Intent** for each bot application that reads messages. Grant thread + send + history permissions in your task channel.
 
-OpenRouter: Dev/Manager defaults use **`openrouter/free`** so heavy work can use the free pool first. The QA bot defaults to **`openai/gpt-4o-mini`** (cheap paid, stable, avoids free-tier **429** thrash). Override with `OPENROUTER_MODEL_QA` (e.g. `google/gemini-2.5-flash-lite` for very low $/token on OpenRouter’s pricing page).
+OpenRouter: use **paid** models on your key to avoid free-pool **429** thrash (e.g. **`openai/gpt-4o-mini`** for Manager/QA, **`anthropic/claude-3.5-haiku`** for Dev in the example manifest). Avoid **`openrouter/free`** for production runs — it routes to rate-limited free endpoints. Override per bot with `OPENROUTER_MODEL_*`.
 
 **Stretching ~\$5:** keep Q&A on a **small / mini / flash-lite** model, cap output tokens in `questionAnswer.ts`, keep history short (already last 10 messages), and put long codegen on **Dev** with a stronger model only when needed.
 

@@ -1,6 +1,15 @@
 import { Colors, EmbedBuilder } from "discord.js";
 import type { AgentRunContext } from "../agents/types.js";
 import { resolveModelForBot } from "../config/botsManifest.js";
+import {
+  hasBuildScript,
+  hasPackageJson,
+  runNpmBuildIfPresent,
+  runNpmInstall,
+  startLocalStaticServer,
+  stopPreviewForWorkspace,
+} from "../tools/previewHost.js";
+import { runDevCodegen } from "./devCodeLoop.js";
 
 const STEP_DELAY_MS = 1000;
 
@@ -44,6 +53,7 @@ async function maybeGenerate(
   model: string,
   roleInstruction: string,
   maxTokens: number,
+  contentMax = 1400,
 ): Promise<string> {
   if (!ctx.openRouter.isConfigured()) {
     return "OpenRouter not configured. Using deterministic scaffold output for now.";
@@ -65,7 +75,7 @@ async function maybeGenerate(
     ],
   });
 
-  return clip(res.content || "No response content returned.", 1400);
+  return clip(res.content || "No response content returned.", contentMax);
 }
 
 /**
@@ -91,9 +101,9 @@ export class TaskPipeline {
     const qa = ctx.registry.getBot("qa")?.definition;
     const manager = ctx.registry.getBot(process.env.LAB_MANAGER_BOT_ID ?? "manager")?.definition;
 
-    const devModel = dev ? resolveModelForBot(dev, process.env) : "openrouter/free";
-    const qaModel = qa ? resolveModelForBot(qa, process.env) : "openrouter/free";
-    const managerModel = manager ? resolveModelForBot(manager, process.env) : "openrouter/free";
+    const devModel = dev ? resolveModelForBot(dev, process.env) : "openai/gpt-4o-mini";
+    const qaModel = qa ? resolveModelForBot(qa, process.env) : "openai/gpt-4o-mini";
+    const managerModel = manager ? resolveModelForBot(manager, process.env) : "openai/gpt-4o-mini";
 
     try {
       if (run.stepCount > stepLimit) {
@@ -139,6 +149,7 @@ export class TaskPipeline {
         qaModel,
         "You are QA bot. Review the proposed implementation and return: risks, improvements, and one test strategy.",
         260,
+        4000,
       );
       await ctx.taskThread.send({
         embeds: [
@@ -158,23 +169,154 @@ export class TaskPipeline {
         return;
       }
 
-      const toolResult = await ctx.toolRunner.exec("npm -v", workspace, 8_000);
-      const devUpdate = toolResult.skipped
-        ? "ToolRunner is in noop mode. Execution commands are scaffolded but not yet running real build commands."
-        : `Tool check ran successfully (exit=${toolResult.exitCode}).`;
+      const codegen = await runDevCodegen(
+        ctx,
+        workspace,
+        devModel,
+        qaReview,
+        () => waitUntilRunnable(ctx, startedAt),
+      );
+      if (codegen.aborted !== false) {
+        await this.postTermination(ctx, codegen.aborted);
+        return;
+      }
+      const { result: devResult } = codegen;
+      const logExcerpt = clip(devResult.lastExecLog, 900);
       await ctx.taskThread.send({
         embeds: [
           new EmbedBuilder()
             .setColor(Colors.Blue)
             .setAuthor({ name: "Lead SWE" })
-            .setTitle("[Step 3/4] Dev execution update")
-            .setDescription(devUpdate)
+            .setTitle("[Step 3/4] Dev codegen")
+            .setDescription(
+              devResult.filesWritten > 0 || devResult.commandsExecuted > 0
+                ? `Wrote **${devResult.filesWritten}** file(s), ran **${devResult.commandsExecuted}** shell step(s), **${devResult.passesCompleted}** model pass(es).`
+                : "Codegen finished with no files/commands this round (see thread messages above).",
+            )
             .addFields(
               { name: "Workspace", value: `\`${workspace}\`` },
               { name: "Exec mode", value: ctx.toolRunner.getMode() },
-            ),
+              ...(logExcerpt
+                ? [{ name: "Command log (trimmed)", value: logExcerpt }]
+                : []),
+            )
+            .setFooter({ text: `model=${devModel}` }),
         ],
       });
+
+      const installTimeout = Math.min(
+        600_000,
+        Math.max(15_000, Number.parseInt(process.env.DEV_PREVIEW_INSTALL_TIMEOUT_MS ?? "300000", 10) || 300_000),
+      );
+      const buildTimeout = Math.min(
+        600_000,
+        Math.max(15_000, Number.parseInt(process.env.DEV_PREVIEW_BUILD_TIMEOUT_MS ?? "300000", 10) || 300_000),
+      );
+
+      if (ctx.toolRunner.getMode() === "noop") {
+        await ctx.taskThread.send({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.DarkButNotBlack)
+              .setTitle("Local preview (skipped)")
+              .setDescription(
+                "Shell is in **noop** mode — no `npm install`, no local URL. Set **`TOOLRUNNER_EXEC_MODE=allowlist`** and restart the bot to enable installs and `http://127.0.0.1/...` preview on this machine.",
+              ),
+          ],
+        });
+      } else if (await hasPackageJson(workspace)) {
+        await ctx.taskThread.send({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Blurple)
+              .setTitle("Local preview — npm install")
+              .setDescription("Installing dependencies (can take a few minutes on first run)."),
+          ],
+        });
+        const inst = await runNpmInstall(ctx.toolRunner, workspace, installTimeout);
+        if (inst.exitCode !== 0 && !inst.skipped) {
+          await ctx.taskThread.send(`npm install exited with code **${inst.exitCode}** — continuing if possible.`);
+        }
+        if (await hasBuildScript(workspace)) {
+          await ctx.taskThread.send({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(Colors.Blurple)
+                .setTitle("Local preview — build")
+                .setDescription("Running `npm run build` …"),
+            ],
+          });
+          const build = await runNpmBuildIfPresent(ctx.toolRunner, workspace, buildTimeout);
+          if (build.ran && build.exitCode !== 0 && !build.skipped) {
+            await ctx.taskThread.send(
+              `Build exited with code **${build.exitCode}** — serving whatever exists (e.g. static files).`,
+            );
+          }
+        }
+        await ctx.taskThread.send({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Green)
+              .setTitle("Local preview — static server")
+              .setDescription("Starting `npx serve` — next message will include the **127.0.0.1** URL."),
+          ],
+        });
+        const preview = await startLocalStaticServer(ctx.toolRunner, workspace, ctx.taskThread.id);
+        if (preview.ok) {
+          await ctx.taskThread.send({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(Colors.Green)
+                .setTitle("Open in your browser (this PC)")
+                .setDescription(
+                  `**${preview.url}**\nServing \`${preview.serveDir}\` from the bot’s workspace.\nOnly works on the machine running the bot (not from your phone on cellular).`,
+                ),
+            ],
+          });
+        } else {
+          await ctx.taskThread.send({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(Colors.Red)
+                .setTitle("Local preview failed")
+                .setDescription(preview.reason),
+            ],
+          });
+        }
+      } else {
+        await ctx.taskThread.send({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Green)
+              .setTitle("Local preview — static server")
+              .setDescription(
+                "No `package.json` — serving the workspace as static files (e.g. `index.html`).",
+              ),
+          ],
+        });
+        const preview = await startLocalStaticServer(ctx.toolRunner, workspace, ctx.taskThread.id);
+        if (preview.ok) {
+          await ctx.taskThread.send({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(Colors.Green)
+                .setTitle("Open in your browser (this PC)")
+                .setDescription(
+                  `**${preview.url}**\nServing \`${preview.serveDir}\` from the bot’s workspace.`,
+                ),
+            ],
+          });
+        } else {
+          await ctx.taskThread.send({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(Colors.Red)
+                .setTitle("Local preview failed")
+                .setDescription(preview.reason),
+            ],
+          });
+        }
+      }
 
       await sleep(STEP_DELAY_MS);
       ctx.taskRuns.setPhase(ctx.taskThread.id, "manager_wrapup");
@@ -243,6 +385,7 @@ export class TaskPipeline {
     const ok = ctx.taskRuns.cancel(threadId, `${reason} (by ${byUserId})`);
     if (ok) {
       await ctx.taskRuns.persist();
+      await stopPreviewForWorkspace(ctx.taskRuns.get(threadId)?.workspacePath);
     }
     return ok;
   }

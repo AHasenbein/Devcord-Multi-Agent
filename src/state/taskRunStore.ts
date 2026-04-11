@@ -111,6 +111,15 @@ export class TaskRunStore {
     run.updatedAt = Date.now();
   }
 
+  addStepCount(threadId: string, delta: number): void {
+    const run = this.get(threadId);
+    if (!run || delta <= 0) {
+      return;
+    }
+    run.stepCount += delta;
+    run.updatedAt = Date.now();
+  }
+
   pause(threadId: string): boolean {
     const run = this.get(threadId);
     if (!run || run.cancelled) {
