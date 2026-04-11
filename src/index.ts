@@ -36,7 +36,7 @@ async function main(): Promise<void> {
       questionAnswerChannelId: config.env.QUESTION_ANSWER_CHANNEL_ID ?? "(unset)",
       questionAnswerBotId: config.env.QUESTION_ANSWER_BOT_ID ?? "qa",
       labManagerBotId: config.env.LAB_MANAGER_BOT_ID ?? "manager",
-      labManagerTriggerMode: config.env.LAB_MANAGER_TRIGGER_MODE ?? "mention_or_phrase",
+      labManagerTriggerMode: config.env.LAB_MANAGER_TRIGGER_MODE ?? "all",
       toolRunnerMode: toolRunner.getMode(),
       codeWorkRoot: toolRunner.getRoot(),
       taskMaxWallMs: config.env.TASK_MAX_WALL_MS,

@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { ChannelType, type Message } from "discord.js";
 import type { AppConfig } from "../../config/appConfig.js";
 import { resolveModelForBot } from "../../config/botsManifest.js";
@@ -28,9 +29,12 @@ const SYSTEM_PROMPT_BASE = [
   "A LIVE CONTEXT block is appended to your instructions on every message — it lists real bot identities and current task-run state from this host. Trust it for questions about which bot is which, whether SWE/Dev is busy, and what task text is associated with a run.",
   "SWE / Lead SWE / Dev-Bot refer to the same bot (manifest id usually `dev`). Lead-Bot / Manager is the manager bot. You are the QA bot.",
   "When THIS THREAD RUNTIME DETAIL is present, you are answering about that specific task thread — use it for frameworks (package.json), phase, workspace path, and TASK.md. If absent, you may still summarize from the global active-run list.",
+  "RECENT COMPLETED PROJECTS (when present) lists finished tasks from this host, newest by last update first — use it for “what did we build last”, “what was the last project”, or what a past deliverable does. The first entry is the most recently completed work in saved state. Excerpts (TASK.md, README, index.html, and **source file excerpts** such as .js/.ts linked from the page or common entry paths) are read from disk on this host; treat them as factual.",
+  "For “how does it work” / implementation questions about a past project, **base your answer on those excerpts** — summarize or quote what they show. If no source excerpt covers the detail, say the LIVE CONTEXT doesn’t include that file rather than guessing.",
+  "If RECENT COMPLETED PROJECTS is absent, says none recorded, or a workspace is unreadable, say you don’t have that persisted state — do not invent product features, stacks, or prior projects.",
   "If the user asks the Manager to confirm something, say they should ask **Lead-Bot** in the **lab channel** (see LIVE CONTEXT for the channel id): Manager reads that channel and task threads.",
-  "If LIVE CONTEXT shows no active runs, say no in-flight task appears in saved state (or the process just started).",
-  "Do not claim you read files or repositories unless that context is provided in the conversation.",
+  "If LIVE CONTEXT shows no active runs, say no in-flight task appears in saved state (or the process just started) — recent completed projects may still be listed separately.",
+  "Do not claim you read files or repositories beyond what LIVE CONTEXT provides.",
   "Use normal English spacing: a single space between every word, and a space after punctuation before the next sentence (never output run-ons like Texasis).",
 ].join(" ");
 
@@ -41,7 +45,7 @@ const DELEGATED_DEV_QA_SYSTEM = [
   "The user’s question is programming or computer science (code, algorithms, data structures, debugging, languages, APIs, tools).",
   "Answer ONLY the question in the user message below. Do not answer unrelated topics (e.g. do not dump prior examples like BST unless this question asks for them).",
   "Answer directly. Use fenced markdown code blocks when showing code. Be concise unless the question needs depth.",
-  "The LIVE CONTEXT block may list active tasks and dependency hints — use it when relevant.",
+  "The LIVE CONTEXT block may list active tasks, RECENT COMPLETED PROJECTS (TASK.md, HTML, and **implementation file excerpts** from this host), and dependency hints. For questions about how the code works, answer from those excerpts; do not hand-wave to “the JavaScript file” if excerpts are present.",
 ].join(" ");
 
 /** QA handoff line before Lead SWE answers. Override with QA_DELEGATE_HANDOFF using `{mention}` for the dev bot user id. */
@@ -61,6 +65,7 @@ function buildLiveContextBlock(
   services: QuestionAnswerServices,
   threadRuntimeDetail?: string,
   channelRunSnapshots?: string,
+  recentCompletedDigest?: string,
 ): string {
   const lines: string[] = [];
   lines.push(`Lab / task channel id: \`${config.env.TASK_CHANNEL_ID}\` (use !task and Manager planning here).`);
@@ -88,6 +93,12 @@ function buildLiveContextBlock(
     if (active.length > cap) {
       lines.push(`…and ${active.length - cap} more (truncated).`);
     }
+  }
+  if (recentCompletedDigest?.trim()) {
+    lines.push("");
+    lines.push("---");
+    lines.push("RECENT COMPLETED PROJECTS (newest first; authoritative for what was built on this host):");
+    lines.push(recentCompletedDigest.trim());
   }
   if (channelRunSnapshots?.trim()) {
     lines.push("");
@@ -188,6 +199,17 @@ async function buildThreadRuntimeDetail(
     } catch {
       lines.push("TASK.md missing or unreadable.");
     }
+
+    let indexHtmlRaw: string | undefined;
+    try {
+      indexHtmlRaw = await services.toolRunner.readText(join(ws, "index.html"));
+    } catch {
+      indexHtmlRaw = undefined;
+    }
+    await appendWorkspaceImplementationExcerpts(services, ws, lines, {
+      indexHtml: indexHtmlRaw,
+      skipRelPaths: [],
+    });
   }
 
   return lines.join("\n");
@@ -199,6 +221,260 @@ function clip(text: string, max: number): string {
     return t;
   }
   return `${t.slice(0, max - 1)}…`;
+}
+
+function parseRecentCompletedLimit(): number {
+  const raw = process.env.QA_RECENT_COMPLETED_LIMIT?.trim();
+  if (raw === "0") {
+    return 0;
+  }
+  if (raw === undefined || raw === "") {
+    return 3;
+  }
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 0 ? Math.min(n, 50) : 3;
+}
+
+function parseProjectDigestMaxChars(): number {
+  const raw = process.env.QA_PROJECT_DIGEST_MAX_CHARS?.trim();
+  if (!raw) {
+    return 8000;
+  }
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 50_000) : 8000;
+}
+
+function parseImplScriptExcerptChars(): number {
+  const raw = process.env.QA_IMPL_SCRIPT_EXCERPT_CHARS?.trim();
+  if (!raw) {
+    return 3500;
+  }
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 20_000) : 3500;
+}
+
+function parseImplScriptMaxFiles(): number {
+  const raw = process.env.QA_IMPL_SCRIPT_MAX_FILES?.trim();
+  if (!raw) {
+    return 5;
+  }
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 12) : 5;
+}
+
+/** Common entry scripts when `<script src>` discovery misses (flat or src/ layout). */
+const STATIC_IMPL_SCRIPT_CANDIDATES = [
+  "script.js",
+  "main.js",
+  "app.js",
+  "index.js",
+  "src/index.js",
+  "src/main.js",
+  "src/app.js",
+];
+
+function normalizeHtmlScriptPath(src: string): string {
+  const pathOnly = (src.split("?")[0] ?? src).split("#")[0] ?? src;
+  let rel = pathOnly.trim().replace(/^\.\//, "");
+  if (rel.startsWith("/")) {
+    rel = rel.slice(1);
+  }
+  return rel;
+}
+
+/** Local script paths from `<script src="...">` (skips http(s), data, blob). */
+function extractScriptSrcsFromHtml(html: string, max = 8): string[] {
+  const out: string[] = [];
+  const head = html.length > 200_000 ? html.slice(0, 200_000) : html;
+  const re = /<script[^>]*\bsrc=["']([^"']+)["']/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(head)) !== null && out.length < max) {
+    const src = m[1]?.trim();
+    if (!src || /^https?:\/\//i.test(src) || src.startsWith("//")) {
+      continue;
+    }
+    if (src.startsWith("data:") || src.startsWith("blob:")) {
+      continue;
+    }
+    const rel = normalizeHtmlScriptPath(src);
+    if (!/\.(js|mjs|cjs|jsx|tsx?)$/i.test(rel)) {
+      continue;
+    }
+    if (!out.includes(rel)) {
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
+async function appendWorkspaceImplementationExcerpts(
+  services: QuestionAnswerServices,
+  workspace: string,
+  bodyLines: string[],
+  options: { indexHtml?: string; skipRelPaths?: readonly string[] },
+): Promise<void> {
+  const perFile = parseImplScriptExcerptChars();
+  const maxFiles = parseImplScriptMaxFiles();
+  const skip = new Set(
+    (options.skipRelPaths ?? []).map((p) => normalizeHtmlScriptPath(p.replace(/\\/g, "/"))),
+  );
+
+  const order: string[] = [];
+  if (options.indexHtml) {
+    for (const rel of extractScriptSrcsFromHtml(options.indexHtml)) {
+      if (!skip.has(rel)) {
+        order.push(rel);
+      }
+    }
+  }
+  for (const c of STATIC_IMPL_SCRIPT_CANDIDATES) {
+    if (!skip.has(c) && !order.includes(c)) {
+      order.push(c);
+    }
+  }
+
+  let count = 0;
+  for (const rel of order) {
+    if (count >= maxFiles) {
+      break;
+    }
+    if (skip.has(rel)) {
+      continue;
+    }
+    try {
+      const fullPath = join(workspace, rel);
+      const raw = await services.toolRunner.readText(fullPath);
+      bodyLines.push(`${rel} excerpt:\n${clip(raw, perFile)}`);
+      skip.add(rel);
+      count++;
+    } catch {
+      /* missing */
+    }
+  }
+}
+
+/**
+ * Summarizes recently completed task runs and reads bounded excerpts from each workspace
+ * (package.json, TASK.md, README, index.html or package "main", plus implementation scripts).
+ */
+async function buildRecentCompletedProjectsDigest(
+  services: QuestionAnswerServices,
+): Promise<string | undefined> {
+  const limit = parseRecentCompletedLimit();
+  if (limit === 0) {
+    return undefined;
+  }
+  const totalCap = parseProjectDigestMaxChars();
+  const runs = services.taskRuns.listRecentCompletedRuns(limit);
+  if (runs.length === 0) {
+    return clip(
+      "No completed task runs in persisted state on this host (task-runs store), or none yet marked **done**.",
+      totalCap,
+    );
+  }
+
+  const blocks: string[] = [];
+  for (const run of runs) {
+    const tr = services.threadState.getThread(run.threadId);
+    const preview = clip(tr?.taskPreview ?? run.taskDescription, 400);
+    const header = `Completed run — thread \`${run.threadId}\` (last updated ${new Date(run.updatedAt).toISOString()})\nTask: ${preview}\nWorkspace: \`${run.workspacePath ?? "(not set)"}\``;
+    const bodyLines: string[] = [header];
+
+    const ws = run.workspacePath?.trim();
+    if (!ws) {
+      blocks.push(bodyLines.join("\n"));
+      continue;
+    }
+
+    let indexHtmlRaw: string | undefined;
+    const skipRelPaths: string[] = [];
+
+    try {
+      const rawPkg = await services.toolRunner.readText(join(ws, "package.json"));
+      const pkg = JSON.parse(rawPkg) as {
+        name?: string;
+        description?: string;
+        main?: string;
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      const depNames = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).slice(0, 25);
+      bodyLines.push(
+        `package.json — name: ${pkg.name ?? "(none)"}; description: ${clip(pkg.description ?? "(none)", 280)}`,
+      );
+      if (depNames.length > 0) {
+        bodyLines.push(`package.json — dependencies (sample): ${depNames.join(", ")}`);
+      }
+
+      try {
+        const taskMd = await services.toolRunner.readText(join(ws, "TASK.md"));
+        bodyLines.push(`TASK.md excerpt:\n${clip(taskMd, 2200)}`);
+      } catch {
+        bodyLines.push("TASK.md: (missing or unreadable)");
+      }
+
+      try {
+        const readme = await services.toolRunner.readText(join(ws, "README.md"));
+        bodyLines.push(`README.md excerpt:\n${clip(readme, 1200)}`);
+      } catch {
+        /* optional */
+      }
+
+      let entryRead = false;
+      try {
+        indexHtmlRaw = await services.toolRunner.readText(join(ws, "index.html"));
+        bodyLines.push(`index.html excerpt:\n${clip(indexHtmlRaw, 2000)}`);
+        entryRead = true;
+      } catch {
+        /* no index.html */
+      }
+      if (!entryRead && pkg.main) {
+        const mainRel = pkg.main.replace(/^\.\//, "");
+        try {
+          const mainPath = join(ws, mainRel);
+          const entry = await services.toolRunner.readText(mainPath);
+          bodyLines.push(`Entry (${pkg.main}) excerpt:\n${clip(entry, 2000)}`);
+          skipRelPaths.push(mainRel);
+        } catch {
+          bodyLines.push(`Entry file (${pkg.main}): (missing or unreadable)`);
+        }
+      }
+
+      await appendWorkspaceImplementationExcerpts(services, ws, bodyLines, {
+        indexHtml: indexHtmlRaw,
+        skipRelPaths,
+      });
+    } catch {
+      try {
+        const taskMd = await services.toolRunner.readText(join(ws, "TASK.md"));
+        bodyLines.push(`TASK.md excerpt:\n${clip(taskMd, 2200)}`);
+      } catch {
+        bodyLines.push("TASK.md: (missing or unreadable)");
+      }
+      try {
+        const readme = await services.toolRunner.readText(join(ws, "README.md"));
+        bodyLines.push(`README.md excerpt:\n${clip(readme, 1200)}`);
+      } catch {
+        /* optional */
+      }
+      try {
+        indexHtmlRaw = await services.toolRunner.readText(join(ws, "index.html"));
+        bodyLines.push(`index.html excerpt (no package.json):\n${clip(indexHtmlRaw, 2000)}`);
+      } catch {
+        indexHtmlRaw = undefined;
+        bodyLines.push("(no index.html — implementation excerpts may still come from script files below)");
+      }
+
+      await appendWorkspaceImplementationExcerpts(services, ws, bodyLines, {
+        indexHtml: indexHtmlRaw,
+        skipRelPaths: [],
+      });
+    }
+
+    blocks.push(bodyLines.join("\n"));
+  }
+
+  return clip(blocks.join("\n\n---\n\n"), totalCap);
 }
 
 function delay(ms: number): Promise<void> {
@@ -406,6 +682,8 @@ export function createQuestionAnswerHandler(
         channelRunSnapshots = await buildActiveRunsChannelSnapshot(services);
       }
 
+      const recentCompletedDigest = await buildRecentCompletedProjectsDigest(services);
+
       const recent = await message.channel.messages.fetch({ limit: HISTORY_LIMIT });
       const ordered = [...recent.values()].sort(
         (a, b) => a.createdTimestamp - b.createdTimestamp,
@@ -431,7 +709,13 @@ export function createQuestionAnswerHandler(
         }
       }
 
-      const live = buildLiveContextBlock(config, services, threadRuntimeDetail, channelRunSnapshots);
+      const live = buildLiveContextBlock(
+        config,
+        services,
+        threadRuntimeDetail,
+        channelRunSnapshots,
+        recentCompletedDigest,
+      );
       const systemPrompt = clip(
         `${SYSTEM_PROMPT_BASE}\n\n---\nLIVE CONTEXT (authoritative for this host):\n${live}\n---`,
         12_000,

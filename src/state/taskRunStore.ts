@@ -97,6 +97,16 @@ export class TaskRunStore {
     return [...this.byThreadId.values()].filter((r) => !r.cancelled && r.phase !== "done");
   }
 
+  /** Finished runs (for Q&A “what did we build last”), newest by last update first. */
+  listRecentCompletedRuns(limit: number): TaskRun[] {
+    if (limit <= 0) {
+      return [];
+    }
+    const done = [...this.byThreadId.values()].filter((r) => !r.cancelled && r.phase === "done");
+    done.sort((a, b) => b.updatedAt - a.updatedAt);
+    return done.slice(0, limit);
+  }
+
   setWorkspace(threadId: string, workspacePath: string): void {
     const run = this.get(threadId);
     if (!run) {

@@ -197,8 +197,105 @@ function isAddressedToManagerAlias(text: string): boolean {
   return /\b(lead\s*bot|manager\s*bot|manger\s*bot|hey\s*manager|leadbot|managerbot|mangerbot)\b/i.test(text);
 }
 
+/** Strip mentions and repeated "lead bot" / "hey manager" noise so thread titles and TASK text stay clean. */
+function stripLabAddressingNoise(text: string): string {
+  let s = text.replace(/<@!?\d+>/g, " ").replace(/\s+/g, " ").trim();
+  const prefix =
+    /^(lead\s*bot|manager\s*bot|manger\s*bot|hey\s*manager|leadbot|managerbot|mangerbot)(\s*[,:.\-–—]*)?/i;
+  for (let i = 0; i < 6; i++) {
+    const next = s.replace(prefix, "").trim();
+    if (next === s) {
+      break;
+    }
+    s = next;
+  }
+  return s;
+}
+
+/**
+ * True when this message should replace a prior lab draft (user is pivoting / naming a new task in-line),
+ * not append to it — e.g. "create a color picker app" after an older unrelated spec was saved.
+ */
+function isStandaloneNewTaskMessage(text: string): boolean {
+  const raw = text.trim();
+  if (!raw) {
+    return false;
+  }
+  const t = stripLabAddressingNoise(raw).toLowerCase();
+  if (t.length >= 400) {
+    return true;
+  }
+  if (
+    /\b(new\s+project|another\s+project|different\s+project|start\s+over|start\s+fresh|from\s+scratch|scratch\s+that)\b/.test(
+      t,
+    ) ||
+    /\bforget\s+(that|this|the\s+old|it)\b/.test(t) ||
+    /\b(pivot|switch\s+to|instead\s*,?\s*)\b/.test(t)
+  ) {
+    return true;
+  }
+  if (/\bnew\s+project\s*:/.test(t)) {
+    return true;
+  }
+  // "create platformer project", "make a puzzle project" (no article)
+  if (/\b(create|make|build|start)\s+(?:a\s+|an\s+|the\s+|my\s+)?[a-z0-9][a-z0-9_-]{0,40}\s+project\b/i.test(t)) {
+    return true;
+  }
+  return hasExplicitStartIntent(text) && !isKickoffConfirmationOnly(text);
+}
+
 function hasExplicitStartIntent(text: string): boolean {
-  return /\b(start|go ahead|build now|begin now|ship it|execute)\b/i.test(text);
+  const s = text.trim();
+  if (!s) {
+    return false;
+  }
+  // Ship / go-live phrasing
+  if (/\b(go ahead|build now|begin now|ship it|execute|let'?s\s+go)\b/i.test(s)) {
+    return true;
+  }
+  // "start" as verb for work (start project, start building, start on this)
+  if (/\bstart\s+(building|coding|working|on\b|the\s+(project|build|app|website|site|mvp))\b/i.test(s)) {
+    return true;
+  }
+  if (/\b(start|begin|launch|kick\s*off|kick-off|spin\s*up)\s+(my\s+|the\s+|a\s+|an\s+)?(project|build|mvp|prototype|app|website|site)\b/i.test(s)) {
+    return true;
+  }
+  // Multi-word product names (article + words before head noun): "create a color picker app", "make a todo list website"
+  if (
+    /\b(make|create|build|scaffold)\s+(a|an|the|my)\s+[\w'-][\w\s\-',]{0,100}?\b(app|application|website|web\s*site|game|tool|project|site|page|landing\s*page|dashboard|prototype|demo|mvp|portal)\b/i.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  // "make platformer project" / "build an rpg game" style (adjective stack without requiring leading article)
+  if (/\b(make|create|build|start)\s+(?:a\s+|an\s+|the\s+|my\s+)?[a-z0-9][a-z0-9_-]{0,40}\s+project\b/i.test(s)) {
+    return true;
+  }
+  if (
+    /\b(make|create|build)\s+(?:a\s+|an\s+|the\s+|my\s+)?[a-z0-9][a-z0-9_-]{0,24}\s+game\b/i.test(s)
+  ) {
+    return true;
+  }
+  // Create / make / build + deliverable (covers "create a website", "make an app", "build a landing page")
+  if (
+    /\b(make|create|build|scaffold|generate|develop|code|draft)\s+(a\s+|an\s+|the\s+|my\s+)?(new\s+)?(project|website|web\s*site|web\s*app|webapp|app|application|site|page|landing\s*page|dashboard|portal|tool|mvp|prototype|demo)\b/i.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  if (/\b(new\s+)?(project|app|website|site)\s+(please|now|today)\b/i.test(s)) {
+    return true;
+  }
+  if (/\b(i\s+)?(want|need|would\s+like)\s+(to\s+)?(make|create|build|start)\b/i.test(s)) {
+    return true;
+  }
+  // Bare "start" / "begin" often means go (in lab context)
+  if (/^(start|begin|build|go|ship)\s*[!.]?$/i.test(s)) {
+    return true;
+  }
+  return /\b(start|begin)\b/i.test(s) && /\b(project|build|app|website|task|feature|mvp)\b/i.test(s);
 }
 
 /**
@@ -207,10 +304,7 @@ function hasExplicitStartIntent(text: string): boolean {
  * `taskDescription` (which can hallucinate unrelated app names).
  */
 function isKickoffConfirmationOnly(text: string): boolean {
-  const stripped = text
-    .replace(/<@!?\d+>/g, "")
-    .replace(/^(lead\s*bot|manager\s*bot|hey\s*manager)\s+/i, "")
-    .trim();
+  const stripped = stripLabAddressingNoise(text);
   if (stripped.length > 160) {
     return false;
   }
@@ -219,23 +313,51 @@ function isKickoffConfirmationOnly(text: string): boolean {
       stripped,
     ) ||
     /^just\s+start(ing)?\b/i.test(stripped) ||
-    /^(start|build)\s+(it|now)\b/i.test(stripped) ||
-    /^let'?s\s+(go|build|start)\b/i.test(stripped)
+    /^(start|build|make|create)\s+(it|now)\b/i.test(stripped) ||
+    /^let'?s\s+(go|build|start)\b/i.test(stripped) ||
+    /^(start|begin|launch|make|create)\s+(the\s+|my\s+|a\s+|an\s+)?project\b/i.test(stripped) ||
+    /^(make|create|build)\s+(the\s+)?(app|website|site|mvp)\b/i.test(stripped) ||
+    /^(create|make|build)\s+an\s+(app|mvp|site|website)\b/i.test(stripped) ||
+    /^go[!.]?$/i.test(stripped)
   );
 }
 
 /** Final task text for `start_task`: session draft + latest message, or draft-only on pure "go" messages. */
 function buildKickoffTaskDescription(draftSpec: string, userPrompt: string): string {
-  const draft = draftSpec.trim();
-  const latest = userPrompt.trim();
-  if (isKickoffConfirmationOnly(latest) && draft.length > 0) {
+  const draft = stripLabAddressingNoise(draftSpec);
+  const latest = stripLabAddressingNoise(userPrompt);
+  if (!latest) {
     return draft;
+  }
+  if (isKickoffConfirmationOnly(userPrompt) && draft.length > 0) {
+    return draft;
+  }
+  if (draft.length > 0 && isStandaloneNewTaskMessage(userPrompt)) {
+    return latest;
   }
   return [draft, latest].filter(Boolean).join("\n\n");
 }
 
 function isGenericBuildIntent(text: string): boolean {
-  return /\b(let'?s make|make an app|build an app|create an app|make a website|build a website)\b/i.test(text);
+  const t = text.toLowerCase();
+  return (
+    /\b(let'?s make|let'?s build|let'?s create)\b/i.test(t) ||
+    /\b(make|build|create)\s+(an?\s+)?(app|website|web\s*app|site|project|tool|mvp|prototype)\b/i.test(t)
+  );
+}
+
+/** Hi / hey / thanks — do not run planning LLM with a stale draft. */
+function isCasualGreetingOnly(text: string): boolean {
+  const t = stripLabAddressingNoise(text).toLowerCase();
+  if (t.length === 0 || t.length > 56) {
+    return false;
+  }
+  if (/^(thank\s+you|thanks|thx|ty|tysm)\b/.test(t)) {
+    return true;
+  }
+  return /^(hi+|hey+|hello|yo|hiya|sup|ok(ay)?|cool|nice|good\s+(morning|afternoon|evening)|gm|bye|goodbye)[\s!.?]*$/i.test(
+    t,
+  );
 }
 
 /** Natural-language cancel (e.g. "lead bot cancel task", "clear task", "delete this task") */
@@ -256,7 +378,9 @@ function isCancelTaskIntent(text: string): boolean {
     /\b(clear|delete|remove)\s+the\s+task\b/.test(t) ||
     /\b(stop|abort)\s+(this\s+|the\s+)?task\b/.test(t) ||
     /\b(?:let'?s|lets)\s+cancel\b/.test(t) ||
-    /\bcancel\s+(it|now)\b/.test(t)
+    /\bcancel\s+(it|now)\b/.test(t) ||
+    /\b(clear|reset)\s+(my\s+|the\s+)?(lab\s+)?plan\b/.test(t) ||
+    /\bforget\s+(this\s+)?(plan|draft)\b/.test(t)
   );
 }
 
@@ -329,6 +453,43 @@ async function clearRecentMessages(
   return { deleted, scanned };
 }
 
+/** User explicitly wants to skip planning and ship (used by optional host guard). */
+function hasUrgentKickoffCue(text: string): boolean {
+  const u = stripLabAddressingNoise(text).toLowerCase();
+  return (
+    /\b(start now|build now|ship it|go ahead|execute|just\s+build|kick\s+off\s+now)\b/.test(u) ||
+    /\blet'?s\s+go\b/.test(u) ||
+    /^(yes|yep|do it|go|ship)\s*[!.]?$/i.test(u.trim())
+  );
+}
+
+/**
+ * When LAB_MANAGER_PLAN_FIRST_GUARD=1, downgrade premature start_task to plan_reply so Lead-Bot asks one question first.
+ */
+function shouldDeferKickoffForDetails(userPrompt: string, draftSpec: string): boolean {
+  if (process.env.LAB_MANAGER_PLAN_FIRST_GUARD?.trim() !== "1") {
+    return false;
+  }
+  if (hasUrgentKickoffCue(userPrompt)) {
+    return false;
+  }
+  const u = stripLabAddressingNoise(userPrompt);
+  const d = draftSpec.trim();
+  if (u.length >= 260) {
+    return false;
+  }
+  if (/\n/.test(userPrompt)) {
+    return false;
+  }
+  if (/^\s*[-*•]\s/m.test(userPrompt) || /^\s*[-*•]\s/m.test(draftSpec)) {
+    return false;
+  }
+  if (d.length >= 400) {
+    return false;
+  }
+  return true;
+}
+
 function getDecisionPrompt(
   userPrompt: string,
   draftSpec: string,
@@ -338,13 +499,14 @@ function getDecisionPrompt(
     {
       role: "system",
       content: [
-        "You are the Manager bot in a Discord engineering pod.",
-        "Decide whether to keep planning or start implementation.",
+        "You are Lead-Bot (Manager) in a Discord engineering pod.",
         "Return ONLY valid JSON with keys: action, userFacingAck, taskDescription, updatedSpec.",
         'action must be "plan_reply" or "start_task".',
-        "If the user clearly asks to begin coding/building now, choose start_task.",
-        "userFacingAck should be short and friendly.",
-        "For start_task, taskDescription is optional metadata only — the host will build the real task string from the saved draft spec + the user's messages (do not invent a different product or reuse unrelated examples).",
+        "Default to plan_reply for a new or vague idea until there is enough to implement OR the user clearly wants to skip planning.",
+        "Choose start_task when: the user explicitly says to start/build/ship now, go ahead, start now, ship it, execute, let's go; OR the draft + latest message already spell out concrete scope (features, tech, constraints) so coding can begin.",
+        "Choose plan_reply when: the request is one short sentence with no stack/features; ask ONE concrete follow-up (tech preference, target platform, or 1–2 must-have features). Never reply with only vague lines like \"let's keep planning\" — always include a specific question in userFacingAck.",
+        "updatedSpec should merge the prior draft with the user's latest intent when refining; omit or repeat draft if unchanged.",
+        "For start_task, taskDescription is optional metadata only — the host builds the real task string from saved draft + messages (do not invent a different product).",
       ].join(" "),
     },
     {
@@ -373,7 +535,7 @@ export function createLabManagerHandler(
   config: AppConfig,
   services: LabManagerServices,
 ): (message: Message) => Promise<void> {
-  const triggerMode = config.env.LAB_MANAGER_TRIGGER_MODE ?? "mention_or_phrase";
+  const triggerMode = config.env.LAB_MANAGER_TRIGGER_MODE ?? "all";
   const phrasePrefix = (config.env.LAB_MANAGER_PHRASE_PREFIX ?? "hey manager").trim();
 
   return async (message: Message) => {
@@ -399,7 +561,12 @@ export function createLabManagerHandler(
     }
 
     const clearIntent = isClearChatIntent(userPrompt);
-    const addressedAlias = message.mentions.users.has(managerUserId) || isAddressedToManagerAlias(userPrompt);
+    const inLabScope = inLabChannel || inLabTaskThread;
+    /** With default trigger mode `all`, every message in the lab channel or its task threads is treated as addressed to Lead-Bot. */
+    const addressedToManager =
+      message.mentions.users.has(managerUserId) ||
+      isAddressedToManagerAlias(userPrompt) ||
+      (triggerMode === "all" && inLabScope);
     /** In a lab task thread, allow cancel/delete-current without saying “lead bot”. */
     const threadPriorityIntent =
       inLabTaskThread &&
@@ -440,10 +607,18 @@ export function createLabManagerHandler(
 
     if (
       !shouldTrigger(message, managerUserId, triggerMode, phrasePrefix) &&
-      !addressedAlias &&
+      !addressedToManager &&
       !threadPriorityIntent &&
       !labPlanningFollowUp
     ) {
+      return;
+    }
+
+    if (inLabChannel && !inLabTaskThread && isCasualGreetingOnly(userPrompt)) {
+      await safeReply(
+        message,
+        "Hey! What do you want to build or explore? (If an old idea is still stuck in context, say **delete task** or **clear plan** in the lab and I’ll reset.)",
+      );
       return;
     }
 
@@ -511,7 +686,7 @@ export function createLabManagerHandler(
 
     const threadDeleteScope = getThreadDeleteScope(userPrompt);
     if (threadDeleteScope) {
-      if (threadDeleteScope === "all_active_lab" && !addressedAlias) {
+      if (threadDeleteScope === "all_active_lab" && !addressedToManager) {
         await message.reply({
           embeds: [
             new EmbedBuilder()
@@ -524,7 +699,7 @@ export function createLabManagerHandler(
       }
       if (
         threadDeleteScope === "current" &&
-        !addressedAlias &&
+        !addressedToManager &&
         !(inLabTaskThread && message.channel.isThread())
       ) {
         await message.reply({
@@ -637,17 +812,15 @@ export function createLabManagerHandler(
     }
 
     if (isCancelTaskIntent(userPrompt)) {
-      if (inLabChannel && !inLabTaskThread && !addressedAlias) {
-        if (triggerMode === "all") {
-          await message.reply({
-            embeds: [
-              new EmbedBuilder()
-                .setColor(Colors.Orange)
-                .setTitle("Cancel from lab")
-                .setDescription("Mention me or say **lead bot cancel task** so I know to cancel your run."),
-            ],
-          });
-        }
+      if (inLabChannel && !inLabTaskThread && !addressedToManager && triggerMode !== "all") {
+        await message.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Orange)
+              .setTitle("Cancel from lab")
+              .setDescription("Mention me or say **lead bot cancel task** so I know to cancel your run."),
+          ],
+        });
         return;
       }
 
@@ -660,13 +833,31 @@ export function createLabManagerHandler(
       }
 
       if (!targetThreadId) {
+        services.sessions.upsertByOwner(message.guildId, labChannelId, message.author.id, (current) => {
+          const sessionId = buildLabSessionId(message.guildId, labChannelId, message.author.id);
+          return {
+            sessionId,
+            guildId: message.guildId,
+            labChannelId,
+            ownerUserId: message.author.id,
+            phase: "planning",
+            draftSpec: "",
+            activeThreadId: undefined,
+            updatedAt: new Date().toISOString(),
+            lastKickoffAt: current?.lastKickoffAt,
+            lastStatusAt: current?.lastStatusAt,
+            lastStatusDigest: current?.lastStatusDigest,
+            awaitingPlanningReply: false,
+          };
+        });
+        await services.sessions.persist();
         await message.reply({
           embeds: [
             new EmbedBuilder()
-              .setColor(Colors.Orange)
-              .setTitle("No task to cancel")
+              .setColor(Colors.Green)
+              .setTitle("Lab plan cleared")
               .setDescription(
-                "I couldn’t find an active task for you. Say this from **your task thread**, or from the lab channel after I’ve started a build for you.",
+                "There’s no active task thread to cancel, so I **cleared your saved lab plan** (draft) on this channel. Start fresh whenever you describe a new idea.",
               ),
           ],
         });
@@ -687,6 +878,7 @@ export function createLabManagerHandler(
               ...current,
               phase: "planning",
               activeThreadId: undefined,
+              draftSpec: "",
               updatedAt: new Date().toISOString(),
               awaitingPlanningReply: false,
             };
@@ -762,6 +954,7 @@ export function createLabManagerHandler(
             ...current,
             phase: "planning",
             activeThreadId: undefined,
+            draftSpec: "",
             updatedAt: new Date().toISOString(),
             awaitingPlanningReply: false,
           };
@@ -801,7 +994,7 @@ export function createLabManagerHandler(
           ownerUserId: message.author.id,
           phase: current?.phase ?? "planning",
           // Replace, do not append — old draftSpec would stay first in TASK/thread title (see debug aa1cf6).
-          draftSpec: userPrompt,
+          draftSpec: stripLabAddressingNoise(userPrompt),
           activeThreadId: current?.activeThreadId,
           updatedAt: new Date().toISOString(),
           lastKickoffAt: current?.lastKickoffAt,
@@ -870,7 +1063,18 @@ export function createLabManagerHandler(
         contentPreview: clip(decisionRes.content, 200),
       });
 
-      const parsed = parseManagerDecision(decisionRes.content);
+      let parsed = parseManagerDecision(decisionRes.content);
+      const draftForGuard = existing?.draftSpec ?? "";
+      if (parsed?.action === "start_task" && shouldDeferKickoffForDetails(userPrompt, draftForGuard)) {
+        parsed = {
+          action: "plan_reply",
+          userFacingAck:
+            "Before I open a task thread — preferred stack or runtime (e.g. vanilla HTML/JS vs a framework), and one must-have feature or constraint?",
+          updatedSpec: draftForGuard
+            ? [draftForGuard, stripLabAddressingNoise(userPrompt)].filter(Boolean).join("\n\n")
+            : stripLabAddressingNoise(userPrompt),
+        };
+      }
       const fallbackAck = clip(decisionRes.content || "I can help plan this. Tell me when to start building.");
 
       if (!parsed) {
@@ -884,7 +1088,7 @@ export function createLabManagerHandler(
             labChannelId: message.channelId,
             ownerUserId: message.author.id,
             phase: current?.phase ?? "planning",
-            draftSpec: [current?.draftSpec ?? "", userPrompt].filter(Boolean).join("\n"),
+            draftSpec: [current?.draftSpec ?? "", stripLabAddressingNoise(userPrompt)].filter(Boolean).join("\n"),
             activeThreadId: current?.activeThreadId,
             updatedAt: new Date().toISOString(),
             lastKickoffAt: current?.lastKickoffAt,
@@ -899,7 +1103,8 @@ export function createLabManagerHandler(
         return;
       }
 
-      const nextDraft = parsed.updatedSpec || [existing?.draftSpec ?? "", userPrompt].filter(Boolean).join("\n");
+      const nextDraft =
+        parsed.updatedSpec || [existing?.draftSpec ?? "", stripLabAddressingNoise(userPrompt)].filter(Boolean).join("\n");
 
       if (parsed.action === "start_task") {
         const taskDescription = clip(
