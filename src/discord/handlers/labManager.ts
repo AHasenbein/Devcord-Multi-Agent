@@ -1,0 +1,789 @@
+import {
+  ChannelType,
+  Colors,
+  EmbedBuilder,
+  PermissionsBitField,
+  type Message,
+  type TextChannel,
+  type ThreadChannel,
+} from "discord.js";
+import type { AgentRunContext } from "../../agents/types.js";
+import type { AppConfig } from "../../config/appConfig.js";
+import { resolveModelForBot } from "../../config/botsManifest.js";
+import type { BotRegistry, RegisteredBot } from "../botRegistry.js";
+import type { ChatMessage, OpenRouterClient } from "../../openrouter/client.js";
+import type { LabSessionStore } from "../../state/labSessionStore.js";
+import { buildLabSessionId } from "../../state/labSessionStore.js";
+import type { StartTaskServices } from "../../orchestrator/startTaskFromLab.js";
+import { startTaskFromLab } from "../../orchestrator/startTaskFromLab.js";
+
+const MANAGER_HISTORY_LIMIT = 10;
+const MAX_CLEAR_MESSAGES = 500;
+const DEV_HANDOFF_ACK_DELAY_MS = 1200;
+const DEV_THREAD_UPDATE_DELAY_MS = 900;
+
+type ManagerDecision = {
+  action: "plan_reply" | "start_task";
+  userFacingAck: string;
+  taskDescription?: string;
+  updatedSpec?: string;
+};
+
+export type LabManagerServices = StartTaskServices & {
+  openRouter: OpenRouterClient;
+  sessions: LabSessionStore;
+};
+
+function clip(text: string, max = 1800): string {
+  const t = text.trim();
+  if (t.length <= max) {
+    return t;
+  }
+  return `${t.slice(0, max - 1)}...`;
+}
+
+async function safeReply(message: Message, content: string): Promise<void> {
+  const body = clip(content, 1800) || "I hit an unexpected reply issue. Please try again.";
+  try {
+    await message.reply(body);
+  } catch {
+    if (message.channel.isTextBased() && message.channel.isSendable()) {
+      await message.channel.send(body);
+    }
+  }
+}
+
+async function sendDevKickoffAck(
+  registry: BotRegistry,
+  channelId: string,
+  threadMention: string,
+): Promise<void> {
+  const devBot = registry.getBot("dev");
+  if (!devBot?.client.user) {
+    return;
+  }
+
+  const channel = await devBot.client.channels.fetch(channelId);
+  if (!channel?.isTextBased() || !channel.isSendable()) {
+    return;
+  }
+
+  await channel.send(
+    `Got it — working on it now. I'll post progress in ${threadMention} as I build.`,
+  );
+}
+
+async function sendDevThreadStartUpdate(registry: BotRegistry, threadId: string): Promise<void> {
+  const devBot = registry.getBot("dev");
+  if (!devBot?.client.user) {
+    return;
+  }
+
+  const thread = await devBot.client.channels.fetch(threadId);
+  if (!thread?.isThread()) {
+    return;
+  }
+
+  await thread.send(
+    "Starting now: I'll scaffold the project first, then post incremental updates as each milestone completes.",
+  );
+}
+
+function parseManagerDecision(raw: string): ManagerDecision | undefined {
+  const trimmed = raw.trim();
+  const normalized = trimmed
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/\s*```$/, "");
+  try {
+    const json = JSON.parse(normalized) as Partial<ManagerDecision>;
+    if (json.action !== "plan_reply" && json.action !== "start_task") {
+      return undefined;
+    }
+    return {
+      action: json.action,
+      userFacingAck: typeof json.userFacingAck === "string" ? clip(json.userFacingAck, 1800) : "",
+      taskDescription: typeof json.taskDescription === "string" ? clip(json.taskDescription, 1500) : undefined,
+      updatedSpec: typeof json.updatedSpec === "string" ? clip(json.updatedSpec, 3000) : undefined,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function shouldTrigger(
+  message: Message,
+  managerBotUserId: string,
+  mode: "mention" | "phrase" | "mention_or_phrase" | "all",
+  phrasePrefix: string,
+): boolean {
+  if (mode === "all") {
+    return true;
+  }
+
+  const mention = message.mentions.users.has(managerBotUserId);
+  const phrase = message.content.trim().toLowerCase().startsWith(phrasePrefix.toLowerCase());
+
+  if (mode === "mention") {
+    return mention;
+  }
+  if (mode === "phrase") {
+    return phrase;
+  }
+  return mention || phrase;
+}
+
+function isClearChatIntent(text: string): boolean {
+  const t = text.trim().toLowerCase();
+  return (
+    t.includes("clear all messages in this chat") ||
+    t.includes("clear all messages in this channel") ||
+    t.includes("clear this chat") ||
+    t.includes("clear this channel")
+  );
+}
+
+type ThreadDeleteScope = "current" | "all_active_lab" | undefined;
+
+function getThreadDeleteScope(text: string): ThreadDeleteScope {
+  const t = text.trim().toLowerCase();
+  if (
+    t.includes("delete this thread") ||
+    t.includes("delete current thread") ||
+    t.includes("remove this thread")
+  ) {
+    return "current";
+  }
+  if (
+    t.includes("delete all current discord threads") ||
+    t.includes("delete all current threads") ||
+    t.includes("delete all threads") ||
+    t.includes("remove all threads")
+  ) {
+    return "all_active_lab";
+  }
+  return undefined;
+}
+
+function isAddressedToManagerAlias(text: string): boolean {
+  return /\b(lead\s*bot|manager\s*bot|manger\s*bot|hey\s*manager|leadbot|managerbot|mangerbot)\b/i.test(text);
+}
+
+function hasExplicitStartIntent(text: string): boolean {
+  return /\b(start|go ahead|build now|begin now|ship it|execute)\b/i.test(text);
+}
+
+function isGenericBuildIntent(text: string): boolean {
+  return /\b(let'?s make|make an app|build an app|create an app|make a website|build a website)\b/i.test(text);
+}
+
+/** Natural-language cancel (e.g. "manager bot let's cancel this task") */
+function isCancelTaskIntent(text: string): boolean {
+  const t = text.trim().toLowerCase();
+  if (/\bdon'?t\s+cancel\b/.test(t) || /\bdo not\s+cancel\b/.test(t)) {
+    return false;
+  }
+  return (
+    /\bcancel\s+this\s+task\b/.test(t) ||
+    /\bcancel\s+the\s+task\b/.test(t) ||
+    /\b(stop|abort)\s+(this\s+|the\s+)?task\b/.test(t) ||
+    /\b(?:let'?s|lets)\s+cancel\b/.test(t) ||
+    /\bcancel\s+(it|now)\b/.test(t)
+  );
+}
+
+function canControlTaskInThread(message: Message, thread: ThreadChannel): boolean {
+  const isOwner = thread.ownerId === message.author.id;
+  const canManage = message.member?.permissions.has(PermissionsBitField.Flags.ManageMessages) ?? false;
+  return isOwner || canManage;
+}
+
+function buildAgentContextForThread(
+  registry: BotRegistry,
+  services: LabManagerServices,
+  thread: ThreadChannel,
+): AgentRunContext | undefined {
+  const parent = thread.parent;
+  if (!parent || parent.type !== ChannelType.GuildText) {
+    return undefined;
+  }
+  return {
+    registry,
+    threadState: services.threadState,
+    taskRuns: services.taskRuns,
+    openRouter: services.openRouter,
+    toolRunner: services.toolRunner,
+    parentChannel: parent,
+    taskThread: thread,
+    taskDescription: services.threadState.getThread(thread.id)?.taskPreview ?? "",
+  };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function clearRecentMessages(
+  channel: TextChannel,
+  keepMessageId: string,
+  maxToDelete: number,
+): Promise<{ deleted: number; scanned: number }> {
+  let deleted = 0;
+  let scanned = 0;
+  let before: string | undefined;
+
+  while (deleted < maxToDelete) {
+    const batch = await channel.messages.fetch({ limit: 100, ...(before ? { before } : {}) });
+    if (batch.size === 0) {
+      break;
+    }
+    scanned += batch.size;
+    before = batch.lastKey();
+
+    const candidates = batch.filter((m) => m.id !== keepMessageId);
+    if (candidates.size === 0) {
+      if (batch.size < 100) {
+        break;
+      }
+      continue;
+    }
+
+    const roomLeft = maxToDelete - deleted;
+    const limited = [...candidates.values()].slice(0, roomLeft);
+    const deletedBatch = await channel.bulkDelete(limited, true);
+    deleted += deletedBatch.size;
+
+    if (batch.size < 100 || deleted >= maxToDelete) {
+      break;
+    }
+  }
+
+  return { deleted, scanned };
+}
+
+function getDecisionPrompt(
+  userPrompt: string,
+  draftSpec: string,
+  transcript: string,
+): ChatMessage[] {
+  return [
+    {
+      role: "system",
+      content: [
+        "You are the Manager bot in a Discord engineering pod.",
+        "Decide whether to keep planning or start implementation.",
+        "Return ONLY valid JSON with keys: action, userFacingAck, taskDescription, updatedSpec.",
+        'action must be "plan_reply" or "start_task".',
+        "If the user clearly asks to begin coding/building now, choose start_task.",
+        "userFacingAck should be short and friendly.",
+      ].join(" "),
+    },
+    {
+      role: "user",
+      content: [
+        `Current draft spec: ${draftSpec || "(empty)"}`,
+        `Recent chat: ${transcript || "(none)"}`,
+        `Latest message: ${userPrompt}`,
+      ].join("\n"),
+    },
+  ];
+}
+
+async function fetchTranscript(message: Message): Promise<string> {
+  const recent = await message.channel.messages.fetch({ limit: MANAGER_HISTORY_LIMIT });
+  const ordered = [...recent.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+  return ordered
+    .filter((m) => !m.author.bot)
+    .map((m) => `${m.author.username}: ${clip(m.content, 250)}`)
+    .join(" | ");
+}
+
+export function createLabManagerHandler(
+  registry: BotRegistry,
+  managerBot: RegisteredBot,
+  config: AppConfig,
+  services: LabManagerServices,
+): (message: Message) => Promise<void> {
+  const triggerMode = config.env.LAB_MANAGER_TRIGGER_MODE ?? "mention_or_phrase";
+  const phrasePrefix = (config.env.LAB_MANAGER_PHRASE_PREFIX ?? "hey manager").trim();
+
+  return async (message: Message) => {
+    const managerUserId = managerBot.client.user?.id;
+    if (!managerUserId) {
+      return;
+    }
+    if (message.author.bot) {
+      return;
+    }
+    if (!message.inGuild()) {
+      return;
+    }
+    const inLabChannel = message.channelId === config.env.TASK_CHANNEL_ID;
+    const inLabTaskThread =
+      message.channel.isThread() && message.channel.parentId === config.env.TASK_CHANNEL_ID;
+    if (!inLabChannel && !inLabTaskThread) {
+      return;
+    }
+    const userPrompt = message.content.trim();
+    if (!userPrompt) {
+      return;
+    }
+
+    const clearIntent = isClearChatIntent(userPrompt);
+    const addressedAlias = message.mentions.users.has(managerUserId) || isAddressedToManagerAlias(userPrompt);
+    if (!shouldTrigger(message, managerUserId, triggerMode, phrasePrefix) && !addressedAlias) {
+      return;
+    }
+
+    if (clearIntent) {
+      if (message.channel.type !== ChannelType.GuildText) {
+        await message.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Red)
+              .setTitle("Lab-channel action")
+              .setDescription("Run chat cleanup from the lab text channel."),
+          ],
+        });
+        return;
+      }
+
+      const canRequesterManage =
+        message.member?.permissions.has(PermissionsBitField.Flags.ManageMessages) ?? false;
+      if (!canRequesterManage) {
+        await message.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Red)
+              .setTitle("Permission required")
+              .setDescription("You need the **Manage Messages** permission to run chat cleanup."),
+          ],
+        });
+        return;
+      }
+
+      const botCanManage =
+        message.guild.members.me
+          ?.permissionsIn(message.channel)
+          .has(PermissionsBitField.Flags.ManageMessages) ?? false;
+      if (!botCanManage) {
+        await message.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Red)
+              .setTitle("Missing bot permission")
+              .setDescription("I need **Manage Messages** permission in this channel to clear chat."),
+          ],
+        });
+        return;
+      }
+
+      const { deleted, scanned } = await clearRecentMessages(
+        message.channel,
+        message.id,
+        MAX_CLEAR_MESSAGES,
+      );
+      await message.channel.send({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(Colors.Orange)
+            .setTitle("Chat cleanup complete")
+            .setDescription(
+              `Deleted **${deleted}** recent messages (scanned ${scanned}). Discord will skip messages older than 14 days for bulk delete.`,
+            )
+            .setFooter({ text: `Max per command: ${MAX_CLEAR_MESSAGES}` }),
+        ],
+      });
+      return;
+    }
+
+    const threadDeleteScope = getThreadDeleteScope(userPrompt);
+    if (threadDeleteScope && addressedAlias) {
+      const canRequesterManageThreads =
+        message.member?.permissions.has(PermissionsBitField.Flags.ManageThreads) ?? false;
+      if (!canRequesterManageThreads) {
+        await message.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Red)
+              .setTitle("Permission required")
+              .setDescription("You need the **Manage Threads** permission to delete threads."),
+          ],
+        });
+        return;
+      }
+
+      const botCanManageThreads =
+        message.guild.members.me
+          ?.permissionsIn(message.channel)
+          .has(PermissionsBitField.Flags.ManageThreads) ?? false;
+      if (!botCanManageThreads) {
+        await message.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Red)
+              .setTitle("Missing bot permission")
+              .setDescription("I need **Manage Threads** permission in this channel."),
+          ],
+        });
+        return;
+      }
+
+      if (threadDeleteScope === "current") {
+        if (!message.channel.isThread()) {
+          await message.reply({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(Colors.Red)
+                .setTitle("Thread-only action")
+                .setDescription("Use this command inside a thread (or use all-thread deletion in lab)."),
+            ],
+          });
+          return;
+        }
+
+        const parent = message.channel.parent;
+        const threadName = message.channel.name;
+        await message.channel.delete(`Deleted by Lead-Bot on request from ${message.author.tag}`);
+        if (parent?.isTextBased() && parent.isSendable()) {
+          await parent.send({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(Colors.Orange)
+                .setTitle("Thread deleted")
+                .setDescription(`Deleted thread **${threadName}** on request from <@${message.author.id}>.`),
+            ],
+          });
+        }
+        return;
+      }
+
+      if (message.channel.type !== ChannelType.GuildText) {
+        await message.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Red)
+              .setTitle("Lab-channel action")
+              .setDescription("Run all-thread deletion from the lab text channel."),
+          ],
+        });
+        return;
+      }
+
+      const active = await message.channel.threads.fetchActive();
+      let deleted = 0;
+      let failed = 0;
+      for (const thread of active.threads.values()) {
+        try {
+          await thread.delete(`Bulk deleted by Lead-Bot on request from ${message.author.tag}`);
+          deleted += 1;
+        } catch {
+          failed += 1;
+        }
+      }
+
+      await message.channel.send({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(Colors.Orange)
+            .setTitle("Thread cleanup complete")
+            .setDescription(
+              `Deleted **${deleted}** active thread(s) in this channel.${failed > 0 ? ` Failed: ${failed}.` : ""}`,
+            ),
+        ],
+      });
+      return;
+    }
+
+    if (isCancelTaskIntent(userPrompt)) {
+      const labChannelId = config.env.TASK_CHANNEL_ID;
+      let targetThreadId: string | undefined;
+      if (inLabTaskThread && message.channel.isThread()) {
+        targetThreadId = message.channel.id;
+      } else if (inLabChannel) {
+        targetThreadId = services.sessions.getByOwner(message.guildId, labChannelId, message.author.id)?.activeThreadId;
+      }
+
+      if (!targetThreadId) {
+        await message.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Orange)
+              .setTitle("No task to cancel")
+              .setDescription(
+                "I couldn’t find an active task for you. Say this from **your task thread**, or from the lab channel after I’ve started a build for you.",
+              ),
+          ],
+        });
+        return;
+      }
+
+      const threadChannel = await managerBot.client.channels.fetch(targetThreadId);
+      if (!threadChannel?.isThread()) {
+        await message.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Red)
+              .setTitle("Task thread missing")
+              .setDescription("That task thread no longer exists. If it was deleted, nothing to cancel."),
+          ],
+        });
+        return;
+      }
+
+      if (!canControlTaskInThread(message, threadChannel)) {
+        await message.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Red)
+              .setTitle("Permission required")
+              .setDescription(
+                "Only the **thread owner** or a moderator (**Manage Messages**) can cancel this task.",
+              ),
+          ],
+        });
+        return;
+      }
+
+      const ctx = buildAgentContextForThread(registry, services, threadChannel);
+      if (!ctx) {
+        await message.reply({
+          embeds: [
+            new EmbedBuilder()
+              .setColor(Colors.Red)
+              .setTitle("Cancel failed")
+              .setDescription("Could not load task context for that thread."),
+          ],
+        });
+        return;
+      }
+
+      const ok = await services.pipeline.cancel(
+        targetThreadId,
+        message.author.id,
+        "Natural-language cancel (manager)",
+        ctx,
+      );
+
+      const session = services.sessions.getByOwner(message.guildId, labChannelId, message.author.id);
+      if (ok && session?.activeThreadId === targetThreadId) {
+        services.sessions.upsertByOwner(message.guildId, labChannelId, message.author.id, (current) => {
+          if (!current) {
+            throw new Error("session missing after getByOwner");
+          }
+          return {
+            ...current,
+            phase: "planning",
+            activeThreadId: undefined,
+            updatedAt: new Date().toISOString(),
+          };
+        });
+        await services.sessions.persist();
+      }
+
+      await message.reply({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(ok ? Colors.Green : Colors.Red)
+            .setTitle(ok ? "Task cancelled" : "Cancel failed")
+            .setDescription(
+              ok
+                ? "I’ve signalled the pipeline to stop. You’ll see a confirmation in the task thread."
+                : "Could not cancel this task (no active run record). Try `!cancel-task` inside the thread.",
+            ),
+        ],
+      });
+      return;
+    }
+
+    // Keep kickoff intentional: broad "let's make an app" prompts should collect scope first.
+    if (isGenericBuildIntent(userPrompt) && !hasExplicitStartIntent(userPrompt)) {
+      await safeReply(
+        message,
+        "Absolutely — I can do that. Do you want me to start building now, or should we lock details first (tech stack, features, auth, deployment)?",
+      );
+      services.sessions.upsertByOwner(
+        message.guildId,
+        message.channelId,
+        message.author.id,
+        (current) => ({
+          sessionId: buildLabSessionId(message.guildId, message.channelId, message.author.id),
+          guildId: message.guildId,
+          labChannelId: message.channelId,
+          ownerUserId: message.author.id,
+          phase: current?.phase ?? "planning",
+          draftSpec: [current?.draftSpec ?? "", userPrompt].filter(Boolean).join("\n"),
+          activeThreadId: current?.activeThreadId,
+          updatedAt: new Date().toISOString(),
+          lastKickoffAt: current?.lastKickoffAt,
+          lastStatusAt: current?.lastStatusAt,
+          lastStatusDigest: current?.lastStatusDigest,
+        }),
+      );
+      await services.sessions.persist();
+      return;
+    }
+
+    if (!services.openRouter.isConfigured()) {
+      await message.reply({
+        embeds: [
+          new EmbedBuilder()
+            .setColor(Colors.Red)
+            .setTitle("OpenRouter not configured")
+            .setDescription("Set `OPENROUTER_API_KEY` in `.env` and restart the bot."),
+        ],
+      });
+      return;
+    }
+
+    try {
+      await message.channel.sendTyping();
+      console.log("[manager] planning request", {
+        messageId: message.id,
+        userId: message.author.id,
+        triggerMode,
+      });
+
+      const sessionId = buildLabSessionId(message.guildId, message.channelId, message.author.id);
+      const existing = services.sessions.get(sessionId);
+      const transcript = await fetchTranscript(message);
+
+      const managerModel = resolveModelForBot(managerBot.definition, process.env);
+      const decisionRes = await services.openRouter.chatCompletion({
+        model: managerModel,
+        messages: getDecisionPrompt(userPrompt, existing?.draftSpec ?? "", transcript),
+        temperature: 0.2,
+        maxTokens: 420,
+      });
+      console.log("[manager] raw decision", {
+        model: managerModel,
+        contentPreview: clip(decisionRes.content, 200),
+      });
+
+      const parsed = parseManagerDecision(decisionRes.content);
+      const fallbackAck = clip(decisionRes.content || "I can help plan this. Tell me when to start building.");
+
+      if (!parsed) {
+        services.sessions.upsertByOwner(
+          message.guildId,
+          message.channelId,
+          message.author.id,
+          (current) => ({
+            sessionId,
+            guildId: message.guildId,
+            labChannelId: message.channelId,
+            ownerUserId: message.author.id,
+            phase: current?.phase ?? "planning",
+            draftSpec: [current?.draftSpec ?? "", userPrompt].filter(Boolean).join("\n"),
+            activeThreadId: current?.activeThreadId,
+            updatedAt: new Date().toISOString(),
+            lastKickoffAt: current?.lastKickoffAt,
+            lastStatusAt: current?.lastStatusAt,
+            lastStatusDigest: current?.lastStatusDigest,
+          }),
+        );
+        await services.sessions.persist();
+
+        await safeReply(message, fallbackAck);
+        return;
+      }
+
+      const nextDraft = parsed.updatedSpec || [existing?.draftSpec ?? "", userPrompt].filter(Boolean).join("\n");
+
+      if (parsed.action === "start_task") {
+        const taskDescription = clip(parsed.taskDescription || nextDraft || userPrompt, 1500);
+        const parentChannel =
+          message.channel.type === ChannelType.GuildText
+            ? message.channel
+            : message.channel.parent?.type === ChannelType.GuildText
+              ? message.channel.parent
+              : undefined;
+        if (!parentChannel) {
+          await message.reply({
+            embeds: [
+              new EmbedBuilder()
+                .setColor(Colors.Red)
+                .setTitle("Cannot start task here")
+                .setDescription("Start requests must originate from the lab text channel."),
+            ],
+          });
+          return;
+        }
+        const result = await startTaskFromLab({
+          registry,
+          config,
+          services,
+          parentChannel,
+          guildId: message.guildId,
+          ownerUserId: message.author.id,
+          taskDescription,
+          replyToMessage: message,
+          reason: "Manager kickoff",
+        });
+
+        services.sessions.upsertByOwner(
+          message.guildId,
+          message.channelId,
+          message.author.id,
+          () => ({
+            sessionId,
+            guildId: message.guildId,
+            labChannelId: message.channelId,
+            ownerUserId: message.author.id,
+            phase: "active",
+            draftSpec: nextDraft,
+            activeThreadId: result.threadId,
+            updatedAt: new Date().toISOString(),
+            lastKickoffAt: new Date().toISOString(),
+          }),
+        );
+        await services.sessions.persist();
+
+        if (parsed.userFacingAck) {
+          await message.channel.send(parsed.userFacingAck);
+        }
+
+        const devBot = registry.getBot("dev");
+        const devMention = devBot?.client.user ? `<@${devBot.client.user.id}>` : "Dev-Bot";
+        await message.channel.send(
+          `${devMention} start building this now: ${clip(taskDescription, 700)}\nThread: ${result.taskThreadMention}`,
+        );
+        await sleep(DEV_HANDOFF_ACK_DELAY_MS);
+        await sendDevKickoffAck(registry, message.channelId, result.taskThreadMention);
+        await sleep(DEV_THREAD_UPDATE_DELAY_MS);
+        await sendDevThreadStartUpdate(registry, result.threadId);
+        return;
+      }
+
+      services.sessions.upsertByOwner(
+        message.guildId,
+        message.channelId,
+        message.author.id,
+        (current) => ({
+          sessionId,
+          guildId: message.guildId,
+          labChannelId: message.channelId,
+          ownerUserId: message.author.id,
+          phase: current?.phase ?? "planning",
+          draftSpec: nextDraft,
+          activeThreadId: current?.activeThreadId,
+          updatedAt: new Date().toISOString(),
+          lastKickoffAt: current?.lastKickoffAt,
+          lastStatusAt: current?.lastStatusAt,
+          lastStatusDigest: current?.lastStatusDigest,
+        }),
+      );
+      await services.sessions.persist();
+
+      await safeReply(message, parsed.userFacingAck || "Got it. I updated the plan. Tell me when to start building.");
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.error("[manager] planning failed", { messageId: message.id, detail });
+      await message.reply({
+        embeds: [
+          new EmbedBuilder().setColor(Colors.Red).setTitle("Manager planning failed").setDescription(clip(detail, 3500)),
+        ],
+      });
+    }
+  };
+}

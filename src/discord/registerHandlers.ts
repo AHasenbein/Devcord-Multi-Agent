@@ -1,13 +1,17 @@
 import { Events } from "discord.js";
 import type { AppConfig } from "../config/appConfig.js";
 import type { BotRegistry } from "./botRegistry.js";
+import type { LabSessionStore } from "../state/labSessionStore.js";
+import { createLabManagerHandler } from "./handlers/labManager.js";
 import { createQuestionAnswerHandler } from "./handlers/questionAnswer.js";
+import { createTaskControlHandler } from "./handlers/taskControl.js";
 import { createTaskMessageHandler, type DiscordHandlerServices } from "./handlers/messageCreate.js";
 
 export function registerDiscordHandlers(
   registry: BotRegistry,
   config: AppConfig,
   services: DiscordHandlerServices,
+  sessions: LabSessionStore,
 ): void {
   const command = registry.getCommandBot();
   // Avoid duplicate handlers when `tsx watch` reloads this module without tearing down the old client.
@@ -29,6 +33,28 @@ export function registerDiscordHandlers(
     console.log(`[discord] Q&A enabled: bot="${qaBotId}" channel=${qaChannelId}`);
   } else {
     console.log("[discord] Q&A disabled: QUESTION_ANSWER_CHANNEL_ID is unset");
+  }
+
+  const managerBotId = config.env.LAB_MANAGER_BOT_ID ?? "manager";
+  const managerBot = registry.getBot(managerBotId);
+  if (managerBot) {
+    const managerLabHandler = createLabManagerHandler(registry, managerBot, config, {
+      ...services,
+      sessions,
+    });
+    const taskControlHandler = createTaskControlHandler(registry, config, services);
+
+    managerBot.client.removeAllListeners(Events.MessageCreate);
+    managerBot.client.on(
+      Events.MessageCreate,
+      async (message) => {
+        await taskControlHandler(message);
+        await managerLabHandler(message);
+      },
+    );
+    console.log(`[discord] Manager lab handler enabled: bot="${managerBotId}"`);
+  } else {
+    console.warn(`[discord] Manager lab handler skipped: bot "${managerBotId}" not found`);
   }
 
   for (const { client, definition } of registry.listBots()) {

@@ -2,31 +2,26 @@ import {
   ChannelType,
   Colors,
   EmbedBuilder,
-  ThreadAutoArchiveDuration,
   type Message,
 } from "discord.js";
 import type { AppConfig } from "../../config/appConfig.js";
 import type { BotRegistry } from "../botRegistry.js";
+import type { TaskRunStore } from "../../state/taskRunStore.js";
 import type { ThreadStateStore } from "../../state/threadState.js";
 import type { OpenRouterClient } from "../../openrouter/client.js";
 import { TaskPipeline } from "../../orchestrator/taskPipeline.js";
-import type { AgentRunContext } from "../../agents/types.js";
+import { startTaskFromLab } from "../../orchestrator/startTaskFromLab.js";
+import type { ToolRunner } from "../../tools/toolRunner.js";
 
 export type DiscordHandlerServices = {
   threadState: ThreadStateStore;
+  taskRuns: TaskRunStore;
   openRouter: OpenRouterClient;
+  toolRunner: ToolRunner;
   pipeline: TaskPipeline;
 };
 
 const TASK_PATTERN = /^!task\s+(.+)/is;
-
-function truncateTitle(text: string, max = 90): string {
-  const cleaned = text.replace(/\s+/g, " ").trim();
-  if (cleaned.length <= max) {
-    return cleaned || "task";
-  }
-  return `${cleaned.slice(0, max - 1)}…`;
-}
 
 export function createTaskMessageHandler(
   registry: BotRegistry,
@@ -68,47 +63,17 @@ export function createTaskMessageHandler(
     }
 
     try {
-      const threadName = truncateTitle(taskDescription);
-      const thread = await channel.threads.create({
-        name: threadName,
-        autoArchiveDuration: ThreadAutoArchiveDuration.OneDay,
-        reason: "Devcord task thread",
-      });
-
-      const participatingBotIds = config.manifest.bots.map((b) => b.id);
-
-      services.threadState.upsertThread({
-        threadId: thread.id,
-        guildId: message.guild.id,
-        parentChannelId: channel.id,
-        ownerId: message.author.id,
-        createdAt: new Date().toISOString(),
-        taskPreview: truncateTitle(taskDescription, 500),
-        participatingBotIds,
-      });
-      await services.threadState.persist();
-
-      const ack = new EmbedBuilder()
-        .setColor(Colors.Green)
-        .setTitle("Task thread created")
-        .setDescription(`Discuss in ${thread}`)
-        .addFields(
-          { name: "Task", value: truncateTitle(taskDescription, 900) },
-          { name: "Thread id", value: thread.id },
-        );
-
-      await message.reply({ embeds: [ack] });
-
-      const ctx: AgentRunContext = {
+      await startTaskFromLab({
         registry,
-        threadState: services.threadState,
-        openRouter: services.openRouter,
+        config,
+        services,
         parentChannel: channel,
-        taskThread: thread,
+        guildId: message.guild.id,
+        ownerUserId: message.author.id,
         taskDescription,
-      };
-
-      await services.pipeline.onTaskCreated(ctx);
+        replyToMessage: message,
+        reason: "Dev command (!task)",
+      });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       await message.reply({

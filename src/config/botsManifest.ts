@@ -79,6 +79,20 @@ export const appEnvSchema = z.object({
   QUESTION_ANSWER_CHANNEL_ID: snowflake.optional(),
   /** Manifest bot `id` that handles Q&A (defaults to `qa`). */
   QUESTION_ANSWER_BOT_ID: z.string().min(1).optional(),
+  /** Manifest bot `id` that handles planning in lab (defaults to `manager`). */
+  LAB_MANAGER_BOT_ID: z.string().min(1).optional(),
+  LAB_MANAGER_TRIGGER_MODE: z
+    .enum(["mention", "phrase", "mention_or_phrase", "all"])
+    .optional(),
+  LAB_MANAGER_PHRASE_PREFIX: z.string().min(1).optional(),
+  MANAGER_STATUS_INTERVAL_MS: z.coerce.number().int().positive().optional().default(60_000),
+  MANAGER_STATUS_TARGET: z.enum(["updates", "lab"]).optional(),
+  OPENROUTER_MODEL_MANAGER_STATUS: z.string().min(1).optional(),
+  LAB_SESSION_FILE_PATH: z.string().min(1).optional(),
+  CODE_WORK_ROOT: z.string().min(1).optional(),
+  TOOLRUNNER_EXEC_MODE: z.enum(["noop", "allowlist"]).optional(),
+  TASK_MAX_WALL_MS: z.coerce.number().int().positive().optional().default(300_000),
+  TASK_MAX_STEPS: z.coerce.number().int().positive().optional().default(40),
   BOTS_MANIFEST_PATH: z.string().min(1).optional(),
   OPENROUTER_API_KEY: z
     .string()
@@ -94,6 +108,17 @@ export function parseAppEnv(env: NodeJS.ProcessEnv): AppEnv {
     UPDATES_CHANNEL_ID: env.UPDATES_CHANNEL_ID,
     QUESTION_ANSWER_CHANNEL_ID: env.QUESTION_ANSWER_CHANNEL_ID,
     QUESTION_ANSWER_BOT_ID: env.QUESTION_ANSWER_BOT_ID,
+    LAB_MANAGER_BOT_ID: env.LAB_MANAGER_BOT_ID,
+    LAB_MANAGER_TRIGGER_MODE: env.LAB_MANAGER_TRIGGER_MODE,
+    LAB_MANAGER_PHRASE_PREFIX: env.LAB_MANAGER_PHRASE_PREFIX,
+    MANAGER_STATUS_INTERVAL_MS: env.MANAGER_STATUS_INTERVAL_MS,
+    MANAGER_STATUS_TARGET: env.MANAGER_STATUS_TARGET,
+    OPENROUTER_MODEL_MANAGER_STATUS: env.OPENROUTER_MODEL_MANAGER_STATUS,
+    LAB_SESSION_FILE_PATH: env.LAB_SESSION_FILE_PATH,
+    CODE_WORK_ROOT: env.CODE_WORK_ROOT,
+    TOOLRUNNER_EXEC_MODE: env.TOOLRUNNER_EXEC_MODE,
+    TASK_MAX_WALL_MS: env.TASK_MAX_WALL_MS,
+    TASK_MAX_STEPS: env.TASK_MAX_STEPS,
     BOTS_MANIFEST_PATH: env.BOTS_MANIFEST_PATH,
     OPENROUTER_API_KEY: env.OPENROUTER_API_KEY,
   });

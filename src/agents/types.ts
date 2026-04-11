@@ -2,6 +2,8 @@ import type { GuildTextBasedChannel, ThreadChannel } from "discord.js";
 import type { BotRegistry } from "../discord/botRegistry.js";
 import type { ThreadStateStore } from "../state/threadState.js";
 import type { OpenRouterClient } from "../openrouter/client.js";
+import type { TaskRunStore } from "../state/taskRunStore.js";
+import type { ToolRunner } from "../tools/toolRunner.js";
 
 /**
  * Context passed to agent pipeline steps. Extend this type as you add features
@@ -10,7 +12,9 @@ import type { OpenRouterClient } from "../openrouter/client.js";
 export type AgentRunContext = {
   registry: BotRegistry;
   threadState: ThreadStateStore;
+  taskRuns: TaskRunStore;
   openRouter: OpenRouterClient;
+  toolRunner: ToolRunner;
   /** Where the user ran `!task` */
   parentChannel: GuildTextBasedChannel;
   /** Newly created task thread */

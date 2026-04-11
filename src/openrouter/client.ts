@@ -33,22 +33,37 @@ export class OpenRouterClient {
       throw new Error("OPENROUTER_API_KEY is not set.");
     }
 
-    const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${key}`,
-        "Content-Type": "application/json",
-        // Optional but recommended by OpenRouter for rankings/attribution:
-        "HTTP-Referer": "https://github.com/devcord-multi-agent",
-        "X-Title": "Devcord Multi-Agent",
-      },
-      body: JSON.stringify({
-        model: params.model,
-        messages: params.messages,
-        temperature: params.temperature ?? 0.2,
-        ...(params.maxTokens !== undefined ? { max_tokens: params.maxTokens } : {}),
-      }),
-    });
+    const timeoutMs = Number.parseInt(process.env.OPENROUTER_TIMEOUT_MS ?? "25000", 10);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Number.isFinite(timeoutMs) ? timeoutMs : 25000);
+
+    let res: Response;
+    try {
+      res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${key}`,
+          "Content-Type": "application/json",
+          // Optional but recommended by OpenRouter for rankings/attribution:
+          "HTTP-Referer": "https://github.com/devcord-multi-agent",
+          "X-Title": "Devcord Multi-Agent",
+        },
+        body: JSON.stringify({
+          model: params.model,
+          messages: params.messages,
+          temperature: params.temperature ?? 0.2,
+          ...(params.maxTokens !== undefined ? { max_tokens: params.maxTokens } : {}),
+        }),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw new Error(`OpenRouter timeout after ${timeoutMs}ms`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
 
     if (!res.ok) {
       const text = await res.text();
