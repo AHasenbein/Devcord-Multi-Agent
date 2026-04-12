@@ -31,7 +31,7 @@ export type QuestionAnswerServices = {
 
 const SYSTEM_PROMPT_BASE = [
   "You are the Q&A bot for an engineering pod on Discord.",
-  "Answer clearly in 2–5 short sentences unless the user explicitly asks for more depth.",
+  "Answer clearly in 2–5 short sentences unless the user explicitly asks for more depth, a list, or items on separate lines.",
   "A LIVE CONTEXT block is appended to your instructions on every message — it lists real bot identities and current task-run state from this host. Trust it for questions about which bot is which, whether SWE/Dev is busy, and what task text is associated with a run.",
   "SWE / Lead SWE / Dev-Bot refer to the same bot (manifest id usually `dev`). Lead-Bot / Manager is the manager bot. You are the QA bot.",
   "When THIS THREAD RUNTIME DETAIL is present, you are answering about that specific task thread — use it for frameworks (package.json), phase, workspace path, and TASK.md. If absent, you may still summarize from the global active-run list.",
@@ -44,7 +44,7 @@ const SYSTEM_PROMPT_BASE = [
   "The ORCHESTRATION block explains host paths, tool-runner mode, and what each task **phase** means — use it for “what step are we on?” and why npm or preview might not run.",
   "When LAB SESSIONS (planning in lab channel) is present, it reflects saved lab-channel planner state (draft specs, awaiting a reply from Lead-Bot) — distinct from task-thread **TaskRun** rows.",
   "If LIVE CONTEXT shows **noop** tool mode or **paused** runs, explain those constraints instead of assuming commands ran.",
-  "Use normal English spacing: a single space between every word, and a space after punctuation before the next sentence (never output run-ons like Texasis).",
+  "Within each line use normal English spacing (one space between words; space after punctuation before the next sentence — never run-ons like Texasis). When the user asks for items on different lines, a numbered list, or bullets, put each item on its own line.",
 ].join(" ");
 
 /** When Q&A delegates to Lead SWE for programming questions in the dedicated Q&A channel. */
@@ -53,7 +53,7 @@ const DELEGATED_DEV_QA_SYSTEM = [
   "The QA bot has already told the user they are looping you in — your message is the technical answer only.",
   "The user’s question is programming or computer science (code, algorithms, data structures, debugging, languages, APIs, tools).",
   "Answer ONLY the question in the user message below. Do not answer unrelated topics (e.g. do not dump prior examples like BST unless this question asks for them).",
-  "Answer directly. Use fenced markdown code blocks when showing code. Be concise unless the question needs depth.",
+  "Answer directly. Use fenced markdown code blocks when showing code. Be concise unless the question needs depth. If they ask for one item per line or a list, put each item on its own line.",
   "The LIVE CONTEXT block may list active tasks, RECENT COMPLETED PROJECTS (TASK.md, HTML, and **implementation file excerpts** from this host), and dependency hints. For questions about how the code works, answer from those excerpts; do not hand-wave to “the JavaScript file” if excerpts are present.",
 ].join(" ");
 
@@ -632,10 +632,19 @@ async function classifyProgrammingQuestionForDelegation(
 
 /**
  * Best-effort cleanup for small models that occasionally glue words / sentences.
- * Keeps rules conservative to avoid mangling intentional tokens.
+ * Preserves newlines so lists and “one item per line” survive; only collapses horizontal whitespace per line.
  */
 function normalizeAssistantSpacing(raw: string): string {
-  let s = raw.trim().replace(/\s+/g, " ");
+  let s = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+  const collapseLine = (line: string): string =>
+    line.replace(/[ \t\u00a0]+/g, " ").replace(/^\s+|\s+$/g, "");
+
+  s = s
+    .split("\n")
+    .map((line) => collapseLine(line))
+    .join("\n")
+    .replace(/\n{5,}/g, "\n\n\n\n");
+
   // Common glued contractions from small / noisy models
   s = s.replace(/\bIdon['’]t\b/gi, "I don't");
   s = s.replace(/\bIwon['’]t\b/gi, "I won't");
@@ -650,7 +659,14 @@ function normalizeAssistantSpacing(raw: string): string {
   s = s.replace(/([a-z])([A-Z])/g, "$1 $2");
   // Common glue: "Texas is" rendered as "Texasis" (word + auxiliary) — only when it looks like Name+is.
   s = s.replace(/\b([A-Z][a-z]{4,})(is|are|was|were)\b/g, "$1 $2");
-  return s.replace(/\s+/g, " ").trim();
+
+  s = s
+    .split("\n")
+    .map((line) => collapseLine(line))
+    .join("\n")
+    .trim();
+
+  return s;
 }
 
 export type RunQuestionAnswerPipelineParams = {

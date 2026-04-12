@@ -20,6 +20,15 @@ function chooseTargetChannelId(config: AppConfig, session: LabSession): string {
   return session.labChannelId;
 }
 
+function isUnknownChannelError(e: unknown): boolean {
+  return (
+    typeof e === "object" &&
+    e !== null &&
+    "code" in e &&
+    (e as { code?: number }).code === 10_003
+  );
+}
+
 async function summarizeThread(
   openRouter: OpenRouterClient,
   model: string,
@@ -108,54 +117,65 @@ export class ManagerStatusScheduler {
           continue;
         }
 
-        const thread = await managerClient.channels.fetch(session.activeThreadId);
-        if (!thread?.isThread()) {
-          continue;
+        try {
+          const thread = await managerClient.channels.fetch(session.activeThreadId);
+          if (!thread?.isThread()) {
+            continue;
+          }
+
+          const run = this.taskRuns.get(session.activeThreadId);
+          if (!run || run.cancelled || run.phase === "done") {
+            continue;
+          }
+
+          const recent = await thread.messages.fetch({ limit: 10 });
+          const list = [...recent.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+          const digest = buildDigest(list);
+          if (session.lastStatusDigest === digest) {
+            continue;
+          }
+
+          const targetChannelId = chooseTargetChannelId(this.config, session);
+          const target = await managerClient.channels.fetch(targetChannelId);
+          if (!target?.isTextBased() || !target.isSendable()) {
+            continue;
+          }
+
+          let summary = "No major changes since last update.";
+          if (this.openRouter.isConfigured()) {
+            summary = await summarizeThread(this.openRouter, statusModel, list);
+          }
+
+          const embed = new EmbedBuilder()
+            .setColor(Colors.Gold)
+            .setTitle("Thread status update")
+            .setDescription(summary)
+            .addFields({ name: "Thread", value: `${thread}` })
+            .setFooter({ text: `threadId=${thread.id}` })
+            .setTimestamp(new Date());
+
+          const payload = { embeds: [embed] };
+          await sendAsBot(this.registry, thread.id, "dev", payload);
+          if (target.id !== thread.id) {
+            await sendAsBot(this.registry, target.id, managerBotId, payload);
+          }
+
+          this.sessions.upsert({
+            ...session,
+            updatedAt: new Date().toISOString(),
+            lastStatusAt: new Date().toISOString(),
+            lastStatusDigest: digest,
+          });
+        } catch (err) {
+          if (isUnknownChannelError(err)) {
+            console.warn(
+              "[manager-status] unknown or deleted channel — update `UPDATES_CHANNEL_ID` / lab channel or set `MANAGER_STATUS_INTERVAL_MS=0` to disable. Session:",
+              session.sessionId,
+            );
+            continue;
+          }
+          throw err;
         }
-
-        const run = this.taskRuns.get(session.activeThreadId);
-        if (!run || run.cancelled || run.phase === "done") {
-          continue;
-        }
-
-        const recent = await thread.messages.fetch({ limit: 10 });
-        const list = [...recent.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-        const digest = buildDigest(list);
-        if (session.lastStatusDigest === digest) {
-          continue;
-        }
-
-        const targetChannelId = chooseTargetChannelId(this.config, session);
-        const target = await managerClient.channels.fetch(targetChannelId);
-        if (!target?.isTextBased() || !target.isSendable()) {
-          continue;
-        }
-
-        let summary = "No major changes since last update.";
-        if (this.openRouter.isConfigured()) {
-          summary = await summarizeThread(this.openRouter, statusModel, list);
-        }
-
-        const embed = new EmbedBuilder()
-          .setColor(Colors.Gold)
-          .setTitle("Thread status update")
-          .setDescription(summary)
-          .addFields({ name: "Thread", value: `${thread}` })
-          .setFooter({ text: `threadId=${thread.id}` })
-          .setTimestamp(new Date());
-
-        const payload = { embeds: [embed] };
-        await sendAsBot(this.registry, thread.id, "dev", payload);
-        if (target.id !== thread.id) {
-          await sendAsBot(this.registry, target.id, managerBotId, payload);
-        }
-
-        this.sessions.upsert({
-          ...session,
-          updatedAt: new Date().toISOString(),
-          lastStatusAt: new Date().toISOString(),
-          lastStatusDigest: digest,
-        });
       }
 
       await this.sessions.persist();

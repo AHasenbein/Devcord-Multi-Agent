@@ -38,9 +38,10 @@ function voiceFeatureEnabled(): boolean {
   return v === "1" || v === "true" || v === "yes";
 }
 
+/** Silence after you stop talking before the utterance is cut and sent to Whisper (@discordjs/voice AfterSilence). Lower = snappier; too low may clip mid-pause. */
 function parseSilenceMs(): number {
-  const n = Number.parseInt(process.env.QA_VOICE_SILENCE_MS ?? "1200", 10);
-  return Number.isFinite(n) && n >= 200 && n <= 10_000 ? n : 1200;
+  const n = Number.parseInt(process.env.QA_VOICE_SILENCE_MS ?? "500", 10);
+  return Number.isFinite(n) && n >= 200 && n <= 10_000 ? n : 500;
 }
 
 type GuildVoiceSession = {
@@ -68,6 +69,9 @@ async function playAnswerTts(guildId: string, text: string): Promise<void> {
   const { opusPath, workDir } = await synthesizeSpeechToOpus(text);
   try {
     const resource = createAudioResource(opusPath, { inputType: StreamType.OggOpus });
+    player.once("error", (err) => {
+      console.error("[qa/voice] AudioPlayer error", err);
+    });
     player.play(resource);
     await entersState(player, AudioPlayerStatus.Idle, 300_000);
   } finally {
@@ -321,7 +325,7 @@ export async function tryHandleQaVoiceCommand(
           "**Voice Q&A (Mac, local Whisper)**",
           "- Post in this Q&A channel **while you are in a voice call** and the bot will join automatically (unless `QA_VOICE_AUTO_JOIN=0`).",
           "- Or `!qa-voice join` / `!qa-voice leave` manually.",
-          "Requires: FFmpeg on PATH, Whisper (`QA_WHISPER_*`), and TTS: **Piper** (`QA_TTS_ENGINE=piper` + paths) or macOS **`say`**.",
+          "Requires: FFmpeg on PATH, Whisper (`QA_WHISPER_*`), and TTS: **ElevenLabs** (`QA_ELEVENLABS_*`) or macOS **`say`** (`QA_TTS_ENGINE=say`).",
         ].join("\n"),
       ),
     });
